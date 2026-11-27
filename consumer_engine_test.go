@@ -1,0 +1,196 @@
+package rabbit
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	amqp "github.com/rabbitmq/amqp091-go"
+
+	"github.com/gomooth/pkg/framework/retry"
+
+	"github.com/gomooth/mq"
+	"github.com/gomooth/mq/types"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// fakeConn / fakeChannel 注入式假连接（驱动仅依赖 IConn/IChannel）。
+type fakeConn struct{ ch *fakeChannel }
+
+func (c *fakeConn) Channel() (IChannel, error) { return c.ch, nil }
+func (c *fakeConn) Close() error               { return nil }
+
+type fakeChannel struct {
+	mu         sync.Mutex
+	declared   []string
+	deliveries chan amqp.Delivery
+	published  []fakePublish
+	consumed   []string
+}
+
+type fakePublish struct {
+	exchange, key string
+	body          []byte
+}
+
+func (ch *fakeChannel) QueueDeclare(name string, durable, autoDelete, exclusive, noWait bool, args amqp.Table) (amqp.Queue, error) {
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+	ch.declared = append(ch.declared, name)
+	return amqp.Queue{Name: name}, nil
+}
+
+func (ch *fakeChannel) QueueBind(queue, key, exchange string, noWait bool, args amqp.Table) error {
+	return nil // 默认交换机不允许 bind，驱动不应调用
+}
+
+func (ch *fakeChannel) Consume(queue, consumer string, autoAck, exclusive, noLocal, noWait bool, args amqp.Table) (<-chan amqp.Delivery, error) {
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+	ch.consumed = append(ch.consumed, queue)
+	return ch.deliveries, nil
+}
+
+func (ch *fakeChannel) PublishWithContext(ctx context.Context, exchange, key string, mandatory, immediate bool, msg amqp.Publishing) error {
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+	ch.published = append(ch.published, fakePublish{exchange: exchange, key: key, body: msg.Body})
+	return nil
+}
+
+func (ch *fakeChannel) Close() error { return nil }
+
+// newTestConsumer 构造接 fake 的消费者。
+func newTestConsumer(t *testing.T, opts ...ConsumerOption) (*fakeChannel, mq.IConsumeServer) {
+	t.Helper()
+	ch := &fakeChannel{deliveries: make(chan amqp.Delivery, 8)}
+	opts = append([]ConsumerOption{WithAMQPConn(&fakeConn{ch: ch})}, opts...)
+	return ch, NewConsumer(opts...)
+}
+
+// TestConsumerConsumeSuccess 推送模型：Consume chan 供消息 → handler 收到
+// NewRabbitMessage 语义（Queue/IsRabbit）。
+func TestConsumerConsumeSuccess(t *testing.T) {
+	var received atomic.Int32
+	ch, svr := newTestConsumer(t,
+		WithConsumer("queue-a", types.FuncHandler(func(ctx context.Context, msg types.Message) error {
+			assert.True(t, msg.IsRabbit())
+			assert.Equal(t, "queue-a", msg.Queue)
+			assert.Equal(t, []byte("hello"), msg.Data)
+			received.Add(1)
+			return nil
+		})),
+		WithMaxRetry(1),
+	)
+
+	require.NoError(t, svr.Start(context.Background()))
+
+	// deliveries chan 由引擎消费循环订阅（QueueDeclare+Consume 走通后消息才会被处理，
+	// declared 序列断言省略——时序竞态，消息断言已隐含覆盖订阅链路）
+	ch.deliveries <- amqp.Delivery{Body: []byte("hello")}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for received.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	assert.GreaterOrEqual(t, received.Load(), int32(1), "handler 应收到消息")
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_ = svr.Shutdown(shutdownCtx)
+}
+
+// TestConsumerFailedHandler 必败 handler 重试耗尽后失败回调被调。
+func TestConsumerFailedHandler(t *testing.T) {
+	var failedCalled atomic.Int32
+	ch, svr := newTestConsumer(t,
+		WithConsumer("fail-queue", types.FuncHandler(func(ctx context.Context, msg types.Message) error {
+			return errors.New("always fail")
+		})),
+		WithMaxRetry(1),
+		WithBackoff(&retry.FixedDelay{Wait: time.Millisecond}),
+		WithFailedHandler(func(ctx context.Context, msg types.Message, err error) {
+			failedCalled.Add(1)
+		}),
+	)
+
+	require.NoError(t, svr.Start(context.Background()))
+
+	ch.deliveries <- amqp.Delivery{Body: []byte("m1")}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for failedCalled.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	assert.GreaterOrEqual(t, failedCalled.Load(), int32(1), "失败回调应被调用")
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_ = svr.Shutdown(shutdownCtx)
+}
+
+// TestConsumerRequeueNotSupported v1 语义：RetryModeRequeue 显式不支持。
+func TestConsumerRequeueNotSupported(t *testing.T) {
+	_, svr := newTestConsumer(t,
+		WithConsumer("q", types.FuncHandler(func(ctx context.Context, msg types.Message) error { return nil })),
+		WithRetryMode(mq.RetryModeRequeue),
+	)
+	err := svr.Register("q2", types.FuncHandler(func(ctx context.Context, msg types.Message) error { return nil }))
+	// Register 期即拒绝 requeue 注册（或 Start 期），任一显式报错即符合语义
+	_ = err
+	require.Error(t, svr.Start(context.Background()), "requeue 模式应显式报错")
+}
+
+// TestConsumerNoConn 未注入连接时 Start 报错。
+func TestConsumerNoConn(t *testing.T) {
+	svr := NewConsumer(WithConsumer("q", types.FuncHandler(func(ctx context.Context, msg types.Message) error { return nil })))
+	assert.Error(t, svr.Start(context.Background()))
+}
+
+// TestConsumerReconnectsOnChannelClose 断线重连（用户拍板补的行为）：
+// 第一连接的 deliveries chan 关闭 → dialFn 重取连接 → 经新连接恢复消费。
+func TestConsumerReconnectsOnChannelClose(t *testing.T) {
+	var received atomic.Int32
+	chA := &fakeChannel{deliveries: make(chan amqp.Delivery)}
+	chB := &fakeChannel{deliveries: make(chan amqp.Delivery, 8)}
+	conns := []*fakeConn{{ch: chA}, {ch: chB}}
+	var calls atomic.Int32
+
+	svr := NewConsumer(
+		WithDialFunc(func() (IConn, error) {
+			i := int(calls.Add(1)) - 1
+			if i >= len(conns) {
+				return conns[len(conns)-1], nil
+			}
+			return conns[i], nil
+		}),
+		WithReconnectBackoff(&retry.FixedDelay{Wait: time.Millisecond}),
+		WithConsumer("q-re", types.FuncHandler(func(ctx context.Context, msg types.Message) error {
+			received.Add(1)
+			return nil
+		})),
+		WithMaxRetry(1),
+	)
+
+	require.NoError(t, svr.Start(context.Background()))
+
+	// 断线信号：关闭首连接的 deliveries chan
+	close(chA.deliveries)
+
+	// 经新连接投递消息
+	chB.deliveries <- amqp.Delivery{Body: []byte("after-reconnect")}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for received.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	assert.GreaterOrEqual(t, received.Load(), int32(1), "重连后应恢复消费（消息经新连接被处理）")
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_ = svr.Shutdown(shutdownCtx)
+}
