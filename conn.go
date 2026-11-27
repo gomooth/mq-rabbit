@@ -1,0 +1,62 @@
+// Package rabbit 是 gomooth MQ 家族的 RabbitMQ 驱动（amqp091-go）。
+//
+// 语义（v1）：dest = queue 名，经默认交换机（direct 语义）投递/消费；
+// 只支持 RetryModeSync（Nack 立即重投与 kafka/redis 的延迟 requeue 语义
+// 不同，requeue 显式不支持）；连接经 IConn/IChannel 最小接口抽象，
+// 测试与自定义建连可注入 fake（WithAMQPConn）。
+package rabbit
+
+import (
+	"context"
+
+	amqp "github.com/rabbitmq/amqp091-go"
+)
+
+// IConn 驱动用到的 amqp 连接最小面。
+type IConn interface {
+	Channel() (IChannel, error)
+	Close() error
+}
+
+// IChannel 驱动用到的 amqp 通道最小面（declare/bind/consume/publish）。
+type IChannel interface {
+	QueueDeclare(name string, durable, autoDelete, exclusive, noWait bool, args amqp.Table) (amqp.Queue, error)
+	QueueBind(queue, key, exchange string, noWait bool, args amqp.Table) error
+	Consume(queue, consumer string, autoAck, exclusive, noLocal, noWait bool, args amqp.Table) (<-chan amqp.Delivery, error)
+	PublishWithContext(ctx context.Context, exchange, key string, mandatory, immediate bool, msg amqp.Publishing) error
+	Close() error
+}
+
+// connAdapter 将 *amqp.Connection 适配为 IConn。
+type connAdapter struct{ c *amqp.Connection }
+
+func (a *connAdapter) Channel() (IChannel, error) {
+	ch, err := a.c.Channel()
+	if err != nil {
+		return nil, err
+	}
+	return &channelAdapter{ch: ch}, nil
+}
+
+func (a *connAdapter) Close() error { return a.c.Close() }
+
+// channelAdapter 将 *amqp.Channel 适配为 IChannel。
+type channelAdapter struct{ ch *amqp.Channel }
+
+func (a *channelAdapter) QueueDeclare(name string, durable, autoDelete, exclusive, noWait bool, args amqp.Table) (amqp.Queue, error) {
+	return a.ch.QueueDeclare(name, durable, autoDelete, exclusive, noWait, args)
+}
+
+func (a *channelAdapter) QueueBind(queue, key, exchange string, noWait bool, args amqp.Table) error {
+	return a.ch.QueueBind(queue, key, exchange, noWait, args)
+}
+
+func (a *channelAdapter) Consume(queue, consumer string, autoAck, exclusive, noLocal, noWait bool, args amqp.Table) (<-chan amqp.Delivery, error) {
+	return a.ch.Consume(queue, consumer, autoAck, exclusive, noLocal, noWait, args)
+}
+
+func (a *channelAdapter) PublishWithContext(ctx context.Context, exchange, key string, mandatory, immediate bool, msg amqp.Publishing) error {
+	return a.ch.PublishWithContext(ctx, exchange, key, mandatory, immediate, msg)
+}
+
+func (a *channelAdapter) Close() error { return a.ch.Close() }
