@@ -10,7 +10,7 @@ import (
 
 	amqp "github.com/rabbitmq/amqp091-go"
 
-	"github.com/gomooth/pkg/framework/retry"
+	"github.com/gomooth/framework/retry"
 
 	"github.com/gomooth/mq"
 	"github.com/gomooth/mq/types"

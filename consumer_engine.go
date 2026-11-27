@@ -7,9 +7,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gomooth/pkg/framework/retry"
-	"github.com/gomooth/pkg/framework/telemetry"
-	"github.com/gomooth/pkg/framework/xcode"
+	"github.com/gomooth/framework/retry"
+	"github.com/gomooth/framework/telemetry"
+	"github.com/gomooth/framework/xcode"
 	"github.com/gomooth/mq/engine"
 	"github.com/gomooth/mq/logutil"
 	"github.com/gomooth/mq/metrics"
