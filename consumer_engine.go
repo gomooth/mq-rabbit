@@ -62,8 +62,10 @@ type consumerEngine struct {
 
 	failedWrapper *failedHandlerWrapper
 
-	connMu sync.Mutex
-	conn   IConn // 当前连接（重连时替换）
+	connMu       sync.Mutex
+	conn         IConn   // 当前连接（重连时替换）
+	reconnectMu  sync.Mutex // 单飞重连锁：断线时多 loop 共享一次 Dial
+	connGen      uint64  // 连接代际：成功重连递增，loop 比对避免重复 Dial
 }
 
 // 编译时接口检查
@@ -204,6 +206,7 @@ func (e *consumerEngine) Start(ctx context.Context) error {
 	}
 	e.connMu.Lock()
 	e.conn = conn
+	e.connGen++
 	e.connMu.Unlock()
 
 	engineCtx, cancel := context.WithCancel(ctx)
@@ -270,25 +273,35 @@ func (e *consumerEngine) consumeLoop(ctx context.Context, qc queueConsumer) {
 			return
 		}
 
+		gen := e.currentGen()
 		ch, err := e.currentChannel()
 		if err != nil {
-			if !e.awaitReconnect(ctx, backoff, err) {
+			if !e.reconnect(ctx, backoff, gen, err) {
 				return
 			}
 			continue
 		}
 
-		// 声明队列（默认交换机：declare 即隐式绑定 routing key=queue 名，无需 QueueBind）
+		// 声明队列；默认交换机（""）协议禁止 bind（declare 即隐式路由 routing key=queue 名），
+		// 自定义交换机必须显式 QueueBind(queue, queue, ex)——否则消息不可路由被 broker 静默丢弃
 		if _, err := ch.QueueDeclare(qc.queueName, true, false, false, false, nil); err != nil {
-			if !e.awaitReconnect(ctx, backoff, err) {
+			if !e.reconnect(ctx, backoff, gen, err) {
 				return
 			}
 			continue
+		}
+		if e.opt.exchange != "" {
+			if err := ch.QueueBind(qc.queueName, qc.queueName, e.opt.exchange, false, nil); err != nil {
+				if !e.reconnect(ctx, backoff, gen, err) {
+					return
+				}
+				continue
+			}
 		}
 
 		deliveries, err := ch.Consume(qc.queueName, "", true, false, false, false, nil)
 		if err != nil {
-			if !e.awaitReconnect(ctx, backoff, err) {
+			if !e.reconnect(ctx, backoff, gen, err) {
 				return
 			}
 			continue
@@ -304,7 +317,7 @@ func (e *consumerEngine) consumeLoop(ctx context.Context, qc queueConsumer) {
 				if !ok {
 					// chan 关闭 = 连接/通道断开 → 重连后重订阅
 					e.Logger.Warn("rabbitmq deliveries closed, reconnecting", "queue", qc.queueName)
-					if !e.awaitReconnect(ctx, backoff, xerror.New("deliveries channel closed")) {
+					if !e.reconnect(ctx, backoff, gen, xerror.New("deliveries channel closed")) {
 						return
 					}
 					break consume
@@ -321,8 +334,17 @@ func (e *consumerEngine) consumeLoop(ctx context.Context, qc queueConsumer) {
 	}
 }
 
-// awaitReconnect 按重连 backoff 循环重 Dial；返回 false 仅当 ctx 取消（停机退出，不视为故障）。
-func (e *consumerEngine) awaitReconnect(ctx context.Context, backoff retry.BackoffStrategy, cause error) bool {
+// reconnect 单飞重连：多队列的 consumeLoop 断线时共享一次 Dial（reconnectMu 串行化 +
+// 连接代际比对——先拿到锁的 loop 重连递增代际，后进者发现代际已变直接复用新连接），
+// 旧连接显式 Close 防泄漏。返回 false 仅当 ctx 取消（停机退出，不算故障）。
+func (e *consumerEngine) reconnect(ctx context.Context, backoff retry.BackoffStrategy, myGen uint64, cause error) bool {
+	e.reconnectMu.Lock()
+	defer e.reconnectMu.Unlock()
+
+	if e.currentGen() != myGen {
+		return true // 别的 loop 已完成重连，直接用新连接
+	}
+
 	attempt := uint(0)
 	for {
 		if ctx.Err() != nil {
@@ -330,9 +352,19 @@ func (e *consumerEngine) awaitReconnect(ctx context.Context, backoff retry.Backo
 		}
 		conn, err := e.opt.dialFn()
 		if err == nil {
+			// Shutdown 竞态兜底：等待锁期间停机了——丢弃新连接
+			if ctx.Err() != nil {
+				_ = conn.Close()
+				return false
+			}
 			e.connMu.Lock()
+			old := e.conn
 			e.conn = conn
+			e.connGen++
 			e.connMu.Unlock()
+			if old != nil {
+				_ = old.Close()
+			}
 			return true
 		}
 		wait := backoff.Delay(attempt)
@@ -344,6 +376,13 @@ func (e *consumerEngine) awaitReconnect(ctx context.Context, backoff retry.Backo
 		case <-time.After(wait):
 		}
 	}
+}
+
+// currentGen 当前连接代际。
+func (e *consumerEngine) currentGen() uint64 {
+	e.connMu.Lock()
+	defer e.connMu.Unlock()
+	return e.connGen
 }
 
 func (e *consumerEngine) currentChannel() (IChannel, error) {

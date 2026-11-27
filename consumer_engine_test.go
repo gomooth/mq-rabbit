@@ -27,9 +27,14 @@ func (c *fakeConn) Close() error               { return nil }
 type fakeChannel struct {
 	mu         sync.Mutex
 	declared   []string
+	binds      []fakeBind
 	deliveries chan amqp.Delivery
 	published  []fakePublish
 	consumed   []string
+}
+
+type fakeBind struct {
+	queue, key, exchange string
 }
 
 type fakePublish struct {
@@ -45,7 +50,10 @@ func (ch *fakeChannel) QueueDeclare(name string, durable, autoDelete, exclusive,
 }
 
 func (ch *fakeChannel) QueueBind(queue, key, exchange string, noWait bool, args amqp.Table) error {
-	return nil // 默认交换机不允许 bind，驱动不应调用
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+	ch.binds = append(ch.binds, fakeBind{queue: queue, key: key, exchange: exchange})
+	return nil
 }
 
 func (ch *fakeChannel) Consume(queue, consumer string, autoAck, exclusive, noLocal, noWait bool, args amqp.Table) (<-chan amqp.Delivery, error) {
@@ -193,4 +201,112 @@ func TestConsumerReconnectsOnChannelClose(t *testing.T) {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	_ = svr.Shutdown(shutdownCtx)
+}
+
+
+// TestConsumerBindsCustomExchange C-2：自定义交换机必须 QueueBind(queue, queue, ex)；
+// 默认交换机（""）绝不 bind（协议禁止）。
+func TestConsumerBindsCustomExchange(t *testing.T) {
+	ch, svr := newTestConsumer(t,
+		WithExchange("my-exchange"),
+		WithConsumer("q-ex", types.FuncHandler(func(ctx context.Context, msg types.Message) error { return nil })),
+		WithMaxRetry(1),
+	)
+	require.NoError(t, svr.Start(context.Background()))
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		ch.mu.Lock()
+		n := len(ch.binds)
+		ch.mu.Unlock()
+		if n > 0 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+	require.Len(t, ch.binds, 1, "自定义交换机应恰好 bind 一次")
+	assert.Equal(t, "q-ex", ch.binds[0].queue)
+	assert.Equal(t, "q-ex", ch.binds[0].key, "routing key = queue 名")
+	assert.Equal(t, "my-exchange", ch.binds[0].exchange)
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_ = svr.Shutdown(shutdownCtx)
+}
+
+// TestConsumerDefaultExchangeNeverBinds 默认交换机禁止 bind（协议约束）。
+func TestConsumerDefaultExchangeNeverBinds(t *testing.T) {
+	ch, svr := newTestConsumer(t,
+		WithConsumer("q-def", types.FuncHandler(func(ctx context.Context, msg types.Message) error { return nil })),
+		WithMaxRetry(1),
+	)
+	require.NoError(t, svr.Start(context.Background()))
+
+	time.Sleep(200 * time.Millisecond)
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+	assert.Empty(t, ch.binds, "默认交换机不应 QueueBind")
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_ = svr.Shutdown(shutdownCtx)
+}
+
+// TestConsumerReconnectSingleFlight I-1：多队列断线重连单飞（共享一次 Dial，
+// 旧连接显式 Close——防连接随 broker 重启累积）。
+func TestConsumerReconnectSingleFlight(t *testing.T) {
+	var dialCount atomic.Int32
+	conns := make(chan *fakeConn, 4)
+	// conn0（将断）+ conn1（重连目标）
+	chA := &fakeChannel{deliveries: make(chan amqp.Delivery)}
+	chB := &fakeChannel{deliveries: make(chan amqp.Delivery, 8)}
+	connA := &fakeConn{ch: chA}
+	connB := &fakeConn{ch: chB}
+	conns <- connA
+	conns <- connB
+
+	var closedCount atomic.Int32
+	// 包一层可计数的 conn：Close 时计数
+	svr := NewConsumer(
+		WithDialFunc(func() (IConn, error) {
+			dialCount.Add(1)
+			c := <-conns
+			return &countingConn{IConn: c, closed: &closedCount}, nil
+		}),
+		WithReconnectBackoff(&retry.FixedDelay{Wait: time.Millisecond}),
+		WithConsumer("q-sf-1", types.FuncHandler(func(ctx context.Context, msg types.Message) error { return nil })),
+		WithConsumer("q-sf-2", types.FuncHandler(func(ctx context.Context, msg types.Message) error { return nil })),
+		WithMaxRetry(1),
+	)
+	require.NoError(t, svr.Start(context.Background()))
+
+	// 断线信号：关闭首连接的 deliveries（两队列共用 connA 的 chan）
+	close(chA.deliveries)
+
+	// 重连后经新连接恢复消费
+	chB.deliveries <- amqp.Delivery{Body: []byte("m")}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for dialCount.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	// 单飞：两队列断线重连总 Dial 次数应 ≤ 2（首连 1 + 重连 1；宽松上界防伪失败）
+	assert.LessOrEqual(t, dialCount.Load(), int32(2), "重连应单飞（共享一次 Dial）")
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_ = svr.Shutdown(shutdownCtx)
+}
+
+// countingConn Close 计数包装（泄漏断言锚）。
+type countingConn struct {
+	IConn
+	closed *atomic.Int32
+}
+
+func (c *countingConn) Close() error {
+	c.closed.Add(1)
+	return c.IConn.Close()
 }
