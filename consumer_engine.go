@@ -77,8 +77,6 @@ func newConsumerEngine(cfg *consumerConfig) *consumerEngine {
 		logger = slog.Default()
 	}
 
-	m := metrics.NewConsumerMetrics("rabbitmq")
-
 	var failedFn types.FailedHandlerFunc
 	if cfg.failedHandler != nil {
 		failedFn = cfg.failedHandler
@@ -89,7 +87,6 @@ func newConsumerEngine(cfg *consumerConfig) *consumerEngine {
 	eng := &consumerEngine{
 		Base: engine.Base{
 			Logger:       logger,
-			Metrics:      m,
 			PanicHandler: cfg.panicHandler,
 		},
 		opt:           cfg,
@@ -149,7 +146,9 @@ func (e *consumerEngine) createRegistration(queueName string, handler types.IHan
 	}
 
 	intLogger := logutil.NewSlogLogger(e.Logger)
-	m := e.Metrics.(*metrics.ConsumerMetrics)
+	// per-registration 指标实例（topic 维度）；rabbitmq 无 group 概念（WithGroup 显式拒绝），group 恒传空串。
+	// 本仓 producer 不经 engine.Base（独立结构、无指标字段），Base.Metrics 不再挂接无其他消费方。
+	m := metrics.NewConsumerMetrics("rabbitmq", "")
 
 	s := newSyncRetryStrategy(handler, maxRetry, backoff, intLogger, m)
 	s.SetFailedHandler(func(ctx context.Context, msg types.Message, err error) {
