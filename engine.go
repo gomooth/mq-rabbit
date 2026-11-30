@@ -8,8 +8,8 @@ import (
 
 // EngineConfig rabbit 消费引擎的装配参数（模板 engines.go wiring 用）。
 type EngineConfig struct {
-	URL           string // amqp://guest:guest@127.0.0.1:5672/
-	Exchange      string // 默认 ""（默认交换机）
+	URL           string               // amqp://guest:guest@127.0.0.1:5672/
+	Exchange      string               // 默认 ""（默认交换机）
 	FailedHandler mq.FailedHandlerFunc // nil 合法：不接失败回调
 }
 

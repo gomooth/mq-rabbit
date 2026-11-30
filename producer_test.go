@@ -8,8 +8,12 @@ import (
 
 	amqp "github.com/rabbitmq/amqp091-go"
 
+	"github.com/gomooth/framework/telemetry"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
 
 // newTestProducer 构造接 fake 的生产者。
@@ -126,5 +130,118 @@ func TestProducerRebuildAfterConnDeath(t *testing.T) {
 	defer good.mu.Unlock()
 	assert.Len(t, good.published, 1, "重试应经新连接投递成功")
 
+	_ = p.Shutdown(context.Background())
+}
+
+// --- producer 指标首次接线（维度化契约）---
+
+func newProducerReader(t *testing.T) *sdkmetric.ManualReader {
+	t.Helper()
+	reader := sdkmetric.NewManualReader()
+	telemetry.SetProvider(telemetry.NewProvider(telemetry.WithMeterProvider(
+		sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)),
+	)))
+	t.Cleanup(func() { telemetry.SetProvider(nil) })
+	return reader
+}
+
+func topicSum(t *testing.T, rm metricdata.ResourceMetrics, name, topic string) int64 {
+	t.Helper()
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			if m.Name != name {
+				continue
+			}
+			sum, ok := m.Data.(metricdata.Sum[int64])
+			if !ok {
+				t.Fatalf("%s 应为 Int64 Sum，实际 %T", name, m.Data)
+			}
+			for _, dp := range sum.DataPoints {
+				if v, ok := dp.Attributes.Value(attribute.Key("topic")); ok && v.AsString() == topic {
+					return dp.Value
+				}
+			}
+		}
+	}
+	t.Fatalf("未收集到 %s{topic=%s}", name, topic)
+	return 0
+}
+
+func TestProducer_TopicMetrics(t *testing.T) {
+	reader := newProducerReader(t)
+	_, p, err := newTestProducer(t, ProducerConfig{URL: "amqp://x"})
+	require.NoError(t, err)
+	require.NoError(t, p.Start(context.Background()))
+
+	require.NoError(t, p.Produce(context.Background(), "orders", []byte("a")))
+
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(context.Background(), &rm))
+	if got := topicSum(t, rm, "rabbitmq.producer.messages", "orders"); got != 1 {
+		t.Errorf("orders 计数 = %d, want 1", got)
+	}
+	_ = p.Shutdown(context.Background())
+}
+
+func TestProducer_ErrorTopicMetrics(t *testing.T) {
+	reader := newProducerReader(t)
+	ch := &fakeChannel{deliveries: make(chan amqp.Delivery, 8), publishErr: errors.New("publish down")}
+	p, err := NewProducer(ProducerConfig{URL: "amqp://x"}, WithProducerConn(&fakeConn{ch: ch}))
+	require.NoError(t, err)
+	require.NoError(t, p.Start(context.Background()))
+
+	require.Error(t, p.Produce(context.Background(), "orders", []byte("a")))
+
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(context.Background(), &rm))
+	if got := topicSum(t, rm, "rabbitmq.producer.errors", "orders"); got != 1 {
+		t.Errorf("orders 错误计数 = %d, want 1", got)
+	}
+	_ = p.Shutdown(context.Background())
+}
+
+// --- 终审挂账清偿补测（两失败分支的 OnError 归因）---
+
+// TestProducer_ErrorTopicMetrics_ChannelFail 通道获取失败（未 Start）也记
+// errors{topic}。
+func TestProducer_ErrorTopicMetrics_ChannelFail(t *testing.T) {
+	reader := newProducerReader(t)
+	// 有 URL 无注入连接且不 Start：channel() 无可用通道报错
+	p, err := NewProducer(ProducerConfig{URL: "amqp://x"})
+	require.NoError(t, err)
+
+	require.Error(t, p.Produce(context.Background(), "orders", []byte("a")))
+
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(context.Background(), &rm))
+	if got := topicSum(t, rm, "rabbitmq.producer.errors", "orders"); got != 1 {
+		t.Errorf("orders 错误计数 = %d, want 1", got)
+	}
+}
+
+// TestProducer_ErrorTopicMetrics_RebuildFail 发布失败后通道重建亦失败
+// （连接 Channel 失败 + 无可用 dial 回退）也记 errors{topic}。
+func TestProducer_ErrorTopicMetrics_RebuildFail(t *testing.T) {
+	reader := newProducerReader(t)
+	ch := &fakeChannel{deliveries: make(chan amqp.Delivery, 8)}
+	conn := &fakeConn{ch: ch}
+	p, err := NewProducer(ProducerConfig{}, WithProducerConn(conn))
+	require.NoError(t, err)
+	require.NoError(t, p.Start(context.Background()))
+
+	// 阶段性注入：发布失败触发 rebuild，连接 Channel 失败、URL 空且 dialFn 缺失
+	// → 重建彻底失败
+	ch.mu.Lock()
+	ch.publishErr = errors.New("publish down")
+	ch.mu.Unlock()
+	conn.channelErr = errors.New("conn dead")
+
+	require.Error(t, p.Produce(context.Background(), "orders", []byte("a")))
+
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(context.Background(), &rm))
+	if got := topicSum(t, rm, "rabbitmq.producer.errors", "orders"); got != 1 {
+		t.Errorf("orders 错误计数 = %d, want 1", got)
+	}
 	_ = p.Shutdown(context.Background())
 }

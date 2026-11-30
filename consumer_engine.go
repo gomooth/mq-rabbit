@@ -62,10 +62,10 @@ type consumerEngine struct {
 
 	failedWrapper *failedHandlerWrapper
 
-	connMu       sync.Mutex
-	conn         IConn   // 当前连接（重连时替换）
-	reconnectMu  sync.Mutex // 单飞重连锁：断线时多 loop 共享一次 Dial
-	connGen      uint64  // 连接代际：成功重连递增，loop 比对避免重复 Dial
+	connMu      sync.Mutex
+	conn        IConn      // 当前连接（重连时替换）
+	reconnectMu sync.Mutex // 单飞重连锁：断线时多 loop 共享一次 Dial
+	connGen     uint64     // 连接代际：成功重连递增，loop 比对避免重复 Dial
 }
 
 // 编译时接口检查
@@ -259,6 +259,7 @@ func (e *consumerEngine) Shutdown(ctx context.Context) error {
 	e.State.Store(engine.Closed)
 	return nil
 }
+
 // consumeLoop 单队列推送消费循环：chan 关闭/Consume error → 重连（backoff）→ 重新订阅。
 func (e *consumerEngine) consumeLoop(ctx context.Context, qc queueConsumer) {
 	tracer := telemetry.Tracer("mq.rabbitmq.consumer")

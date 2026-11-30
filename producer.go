@@ -2,6 +2,8 @@ package rabbit
 
 import (
 	"errors"
+
+	"github.com/gomooth/mq/metrics"
 )
 
 // ProducerConfig 生产者装配参数。
@@ -58,5 +60,5 @@ func NewProducer(cfg ProducerConfig, opts ...ProducerOption) (IProducer, error) 
 		return nil, errEmptyProducerURL
 	}
 	pc.url = cfg.URL
-	return &producer{cfg: cfg, opt: pc, conn: pc.conn}, nil
+	return &producer{cfg: cfg, opt: pc, conn: pc.conn, m: metrics.NewProducerMetrics("rabbitmq")}, nil
 }

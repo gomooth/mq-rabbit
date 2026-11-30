@@ -5,15 +5,17 @@ import (
 	"time"
 
 	"github.com/gomooth/framework/retry"
-	mqretry "github.com/gomooth/mq/retry"
 	"github.com/gomooth/mq/logutil"
 	"github.com/gomooth/mq/metrics"
+	mqretry "github.com/gomooth/mq/retry"
 	"github.com/gomooth/mq/types"
 )
 
 // retryStrategy 重试策略接口（未导出）。
 type retryStrategy interface {
 	OnMessage(ctx context.Context, queue string, data []byte) error
+	// Metrics 暴露内核策略持有的消费者指标实例（per-registration 接线白盒断言用）
+	Metrics() *metrics.ConsumerMetrics
 }
 
 // syncRetryStrategy 同步阻塞重试策略，内部委托给 mqretry.SyncStrategy（v1 唯一模式）。
@@ -41,6 +43,11 @@ func newSyncRetryStrategy(
 			Metrics:  m,
 		}),
 	}
+}
+
+// Metrics 暴露内核策略持有的消费者指标实例（per-registration 接线白盒断言用）。
+func (s *syncRetryStrategy) Metrics() *metrics.ConsumerMetrics {
+	return s.inner.Metrics()
 }
 
 func (s *syncRetryStrategy) SetFailedHandler(fn types.FailedHandlerFunc) {

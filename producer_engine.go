@@ -6,6 +6,7 @@ import (
 
 	amqp "github.com/rabbitmq/amqp091-go"
 
+	"github.com/gomooth/mq/metrics"
 	"github.com/gomooth/mq/types"
 	"github.com/gomooth/xerror"
 )
@@ -16,6 +17,7 @@ type producer struct {
 	cfg  ProducerConfig
 	opt  *producerConfig
 	conn IConn
+	m    *metrics.ProducerMetrics
 
 	mu sync.Mutex
 	ch IChannel
@@ -137,18 +139,22 @@ func (p *producer) ProduceBatch(ctx context.Context, dest string, messages [][]b
 func (p *producer) publish(ctx context.Context, dest string, body []byte) error {
 	ch, err := p.channel()
 	if err != nil {
+		p.m.OnError(dest)
 		return err
 	}
 	if err := ch.PublishWithContext(ctx, p.cfg.Exchange, dest, false, false, amqp.Publishing{Body: body}); err != nil {
 		// 通道故障：重建一次重试
 		ch2, rerr := p.rebuild()
 		if rerr != nil {
+			p.m.OnError(dest)
 			return xerror.Wrap(err, "rabbitmq publish failed (rebuild also failed)")
 		}
 		if err2 := ch2.PublishWithContext(ctx, p.cfg.Exchange, dest, false, false, amqp.Publishing{Body: body}); err2 != nil {
+			p.m.OnError(dest)
 			return xerror.Wrap(err2, "rabbitmq publish failed after rebuild")
 		}
 	}
+	p.m.OnProduce(dest, 1)
 	return nil
 }
 

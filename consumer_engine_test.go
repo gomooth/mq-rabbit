@@ -3,7 +3,6 @@ package rabbit
 import (
 	"context"
 	"errors"
-	"reflect"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -14,16 +13,25 @@ import (
 	"github.com/gomooth/framework/retry"
 
 	"github.com/gomooth/mq"
+	"github.com/gomooth/mq/metrics"
 	"github.com/gomooth/mq/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 // fakeConn / fakeChannel 注入式假连接（驱动仅依赖 IConn/IChannel）。
-type fakeConn struct{ ch *fakeChannel }
+type fakeConn struct {
+	ch         *fakeChannel
+	channelErr error // 非空时 Channel() 失败（通道重建失败路径测试注入）
+}
 
-func (c *fakeConn) Channel() (IChannel, error) { return c.ch, nil }
-func (c *fakeConn) Close() error               { return nil }
+func (c *fakeConn) Channel() (IChannel, error) {
+	if c.channelErr != nil {
+		return nil, c.channelErr
+	}
+	return c.ch, nil
+}
+func (c *fakeConn) Close() error { return nil }
 
 type fakeChannel struct {
 	mu         sync.Mutex
@@ -32,6 +40,7 @@ type fakeChannel struct {
 	deliveries chan amqp.Delivery
 	published  []fakePublish
 	consumed   []string
+	publishErr error // 非空时 PublishWithContext 失败（错误路径测试注入）
 }
 
 type fakeBind struct {
@@ -67,6 +76,9 @@ func (ch *fakeChannel) Consume(queue, consumer string, autoAck, exclusive, noLoc
 func (ch *fakeChannel) PublishWithContext(ctx context.Context, exchange, key string, mandatory, immediate bool, msg amqp.Publishing) error {
 	ch.mu.Lock()
 	defer ch.mu.Unlock()
+	if ch.publishErr != nil {
+		return ch.publishErr
+	}
 	ch.published = append(ch.published, fakePublish{exchange: exchange, key: key, body: msg.Body})
 	return nil
 }
@@ -204,7 +216,6 @@ func TestConsumerReconnectsOnChannelClose(t *testing.T) {
 	_ = svr.Shutdown(shutdownCtx)
 }
 
-
 // TestConsumerBindsCustomExchange C-2：自定义交换机必须 QueueBind(queue, queue, ex)；
 // 默认交换机（""）绝不 bind（协议禁止）。
 func TestConsumerBindsCustomExchange(t *testing.T) {
@@ -335,26 +346,17 @@ func TestConsumer_PerRegistrationMetrics(t *testing.T) {
 	).(*consumerEngine)
 	require.Len(t, eng.registrations, 2)
 
-	first := registrationMetricsPtr(t, eng.registrations[0].strategy)
-	second := registrationMetricsPtr(t, eng.registrations[1].strategy)
-	require.NotZero(t, first, "每个注册应持有非 nil 的 ConsumerMetrics 实例")
-	require.NotZero(t, second, "每个注册应持有非 nil 的 ConsumerMetrics 实例")
-	assert.NotEqual(t, first, second, "两个注册应持有各自独立的 ConsumerMetrics 实例")
+	first := registrationMetrics(t, eng.registrations[0].strategy)
+	second := registrationMetrics(t, eng.registrations[1].strategy)
+	assert.NotSame(t, first, second, "两个注册应持有各自独立的 ConsumerMetrics 实例")
 }
 
-// registrationMetricsPtr 白盒读取注册策略内部持有的 ConsumerMetrics 实例指针。
-// 内核策略（mq/retry）的 cfg 未导出，无法直接取到 Metrics 实例，
-// 这里仅用 reflect 比对实例同一性（per-registration 接线的核心断言）。
-func registrationMetricsPtr(t *testing.T, s retryStrategy) uintptr {
+// registrationMetrics 经策略导出访问器取注册持有的 ConsumerMetrics 实例
+// （per-registration 接线的核心断言——实例同一性）。
+func registrationMetrics(t *testing.T, s retryStrategy) *metrics.ConsumerMetrics {
 	t.Helper()
 
-	inner := reflect.ValueOf(s).Elem().FieldByName("inner")
-	require.True(t, inner.IsValid() && inner.Kind() == reflect.Ptr && !inner.IsNil(),
-		"策略包装应持有内核策略 inner")
-	cfg := inner.Elem().FieldByName("cfg")
-	require.True(t, cfg.IsValid(), "内核策略应持有 cfg 字段")
-	m := cfg.FieldByName("Metrics")
-	require.True(t, m.IsValid() && m.Kind() == reflect.Ptr,
-		"cfg.Metrics 应为 *metrics.ConsumerMetrics")
-	return m.Pointer()
+	m := s.Metrics()
+	require.NotNil(t, m, "策略应持有非 nil 的 ConsumerMetrics 实例")
+	return m
 }

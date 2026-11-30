@@ -15,17 +15,17 @@ type ConsumerOption func(*consumerConfig)
 
 // consumerConfig 消费者引擎配置（未导出）
 type consumerConfig struct {
-	logger         *slog.Logger
-	dialFn         func() (IConn, error) // 连接工厂：首连与重连共用；注入单连接经 WithAMQPConn 转固定工厂
-	exchange       string
-	maxRetry       int
-	backoff        retry.BackoffStrategy
-	retryMode      types.RetryMode
-	handlerTimeout  time.Duration
+	logger           *slog.Logger
+	dialFn           func() (IConn, error) // 连接工厂：首连与重连共用；注入单连接经 WithAMQPConn 转固定工厂
+	exchange         string
+	maxRetry         int
+	backoff          retry.BackoffStrategy
+	retryMode        types.RetryMode
+	handlerTimeout   time.Duration
 	reconnectBackoff retry.BackoffStrategy
-	failedHandler  types.FailedHandlerFunc
-	panicHandler   func(any)
-	consumers      []ConsumerRegistration
+	failedHandler    types.FailedHandlerFunc
+	panicHandler     func(any)
+	consumers        []ConsumerRegistration
 }
 
 // WithAMQPConn 注入现成连接（固定连接工厂：不重连——断线后反复取同一连接；
