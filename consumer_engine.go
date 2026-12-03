@@ -9,7 +9,7 @@ import (
 
 	"github.com/gomooth/framework/retry"
 	"github.com/gomooth/framework/telemetry"
-	"github.com/gomooth/framework/xcode"
+	"github.com/gomooth/mq"
 	"github.com/gomooth/mq/engine"
 	"github.com/gomooth/mq/logutil"
 	"github.com/gomooth/mq/metrics"
@@ -105,12 +105,12 @@ func (e *consumerEngine) Register(queue string, handler types.IHandler, opts ...
 	defer e.regMu.Unlock()
 
 	if e.State.Load() != engine.Idle {
-		return xerror.NewXCode(xcode.ErrMQConsume, "cannot register after consumer started")
+		return xerror.NewXCode(mq.ErrMQConsume, "cannot register after consumer started")
 	}
 
 	cfg := types.ApplyRegisterOptions(opts)
 	if cfg.Group != "" {
-		return xerror.NewXCode(xcode.ErrMQConsume, "rabbitmq does not support WithGroup option")
+		return xerror.NewXCode(mq.ErrMQConsume, "rabbitmq does not support WithGroup option")
 	}
 
 	e.createRegistration(queue, handler)
@@ -171,7 +171,7 @@ func (e *consumerEngine) Start(ctx context.Context) error {
 		if e.State.Load() == engine.Running {
 			return nil
 		}
-		return xerror.NewXCode(xcode.ErrMQConsume, "consumer already closed")
+		return xerror.NewXCode(mq.ErrMQConsume, "consumer already closed")
 	}
 
 	rollback := func() {
@@ -180,11 +180,11 @@ func (e *consumerEngine) Start(ctx context.Context) error {
 
 	if e.opt.dialFn == nil {
 		rollback()
-		return xerror.NewXCode(xcode.ErrMQConsume, "rabbitmq conn is required, use WithAMQPConn() or dial func")
+		return xerror.NewXCode(mq.ErrMQConsume, "rabbitmq conn is required, use WithAMQPConn() or dial func")
 	}
 	if e.opt.retryMode == types.RetryModeRequeue {
 		rollback()
-		return xerror.NewXCode(xcode.ErrMQConsume, "rabbitmq v1 does not support RetryModeRequeue: Nack requeues immediately without delay (unlike kafka/redis)")
+		return xerror.NewXCode(mq.ErrMQConsume, "rabbitmq v1 does not support RetryModeRequeue: Nack requeues immediately without delay (unlike kafka/redis)")
 	}
 
 	e.regMu.Lock()
@@ -194,7 +194,7 @@ func (e *consumerEngine) Start(ctx context.Context) error {
 
 	if len(regs) == 0 {
 		rollback()
-		return xerror.NewXCode(xcode.ErrMQConsume, "no consumers registered")
+		return xerror.NewXCode(mq.ErrMQConsume, "no consumers registered")
 	}
 
 	// 首次连接（懒连接；失败即启动失败，不静默）

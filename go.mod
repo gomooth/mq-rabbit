@@ -5,8 +5,8 @@ go 1.27.0
 toolchain go1.27.4
 
 require (
-	github.com/gomooth/framework v0.2.0
-	github.com/gomooth/mq v0.4.0
+	github.com/gomooth/framework v0.3.0
+	github.com/gomooth/mq v0.5.0
 	github.com/gomooth/xerror v0.1.0
 	github.com/rabbitmq/amqp091-go v1.17.0
 	github.com/stretchr/testify v1.12.1
