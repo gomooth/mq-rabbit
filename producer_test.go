@@ -14,6 +14,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
 
 // newTestProducer 构造接 fake 的生产者。
@@ -244,4 +245,28 @@ func TestProducer_ErrorTopicMetrics_RebuildFail(t *testing.T) {
 		t.Errorf("orders 错误计数 = %d, want 1", got)
 	}
 	_ = p.Shutdown(context.Background())
+}
+
+// TestProducer_PublishInjectsTraceHeaders 生产侧消息 headers 应携带
+// W3C traceparent（链路传播起点）
+func TestProducer_PublishInjectsTraceHeaders(t *testing.T) {
+	tp := sdktrace.NewTracerProvider()
+	defer func() { _ = tp.Shutdown(context.Background()) }()
+	produceCtx, span := tp.Tracer("test").Start(context.Background(), "produce")
+	defer span.End()
+
+	ch, p, err := newTestProducer(t, ProducerConfig{URL: "amqp://x"})
+	require.NoError(t, err)
+
+	require.NoError(t, p.Produce(produceCtx, "trace-queue", []byte("m")))
+
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+	require.Len(t, ch.published, 1)
+	tpVal, ok := ch.published[0].headers["traceparent"]
+	require.True(t, ok, "发布消息应携带 traceparent")
+	tpStr, isStr := tpVal.(string)
+	require.True(t, isStr)
+	assert.Contains(t, tpStr, span.SpanContext().TraceID().String(),
+		"traceparent 应含当前 span 的 trace id")
 }

@@ -338,7 +338,9 @@ func (e *consumerEngine) consumeLoop(ctx context.Context, qc queueConsumer) {
 					break consume
 				}
 
-				spanCtx, span := tracer.Start(ctx, fmt.Sprintf("consume:%s", qc.queueName))
+				// 从消息 headers 提取链路上下文（生产侧注入的 W3C TraceContext）
+				msgCtx := propagateFromDelivery(ctx, d)
+				spanCtx, span := tracer.Start(msgCtx, fmt.Sprintf("consume:%s", qc.queueName))
 				if err := qc.strategy.OnMessage(spanCtx, qc.queueName, d.Body); err != nil {
 					span.RecordError(err)
 					span.SetStatus(codes.Error, err.Error())

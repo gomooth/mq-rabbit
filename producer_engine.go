@@ -142,14 +142,15 @@ func (p *producer) publish(ctx context.Context, dest string, body []byte) error 
 		p.m.OnError(dest)
 		return err
 	}
-	if err := ch.PublishWithContext(ctx, p.cfg.Exchange, dest, false, false, amqp.Publishing{Body: body}); err != nil {
+	msg := amqp.Publishing{Body: body, Headers: injectTraceHeaders(ctx)}
+	if err := ch.PublishWithContext(ctx, p.cfg.Exchange, dest, false, false, msg); err != nil {
 		// 通道故障：重建一次重试
 		ch2, rerr := p.rebuild()
 		if rerr != nil {
 			p.m.OnError(dest)
 			return xerror.Wrap(err, "rabbitmq publish failed (rebuild also failed)")
 		}
-		if err2 := ch2.PublishWithContext(ctx, p.cfg.Exchange, dest, false, false, amqp.Publishing{Body: body}); err2 != nil {
+		if err2 := ch2.PublishWithContext(ctx, p.cfg.Exchange, dest, false, false, msg); err2 != nil {
 			p.m.OnError(dest)
 			return xerror.Wrap(err2, "rabbitmq publish failed after rebuild")
 		}

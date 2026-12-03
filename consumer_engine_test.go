@@ -34,17 +34,17 @@ func (c *fakeConn) Channel() (IChannel, error) {
 func (c *fakeConn) Close() error { return nil }
 
 type fakeChannel struct {
-	mu                sync.Mutex
-	declared          []string
-	binds             []fakeBind
-	deliveries        chan amqp.Delivery
-	published         []fakePublish
-	consumed          []string
+	mu                  sync.Mutex
+	declared            []string
+	binds               []fakeBind
+	deliveries          chan amqp.Delivery
+	published           []fakePublish
+	consumed            []string
 	consumedWithAutoAck []bool // 每次 Consume 的 autoAck 参数
-	qosCalls          []int   // 每次 Qos 的 prefetchCount
-	acked             []uint64
-	nacked            []fakeNackRecord
-	publishErr        error // 非空时 PublishWithContext 失败（错误路径测试注入）
+	qosCalls            []int  // 每次 Qos 的 prefetchCount
+	acked               []uint64
+	nacked              []fakeNackRecord
+	publishErr          error // 非空时 PublishWithContext 失败（错误路径测试注入）
 }
 
 type fakeBind struct {
@@ -54,6 +54,7 @@ type fakeBind struct {
 type fakePublish struct {
 	exchange, key string
 	body          []byte
+	headers       amqp.Table
 }
 
 func (ch *fakeChannel) QueueDeclare(name string, durable, autoDelete, exclusive, noWait bool, args amqp.Table) (amqp.Queue, error) {
@@ -105,7 +106,7 @@ func (ch *fakeChannel) PublishWithContext(ctx context.Context, exchange, key str
 	if ch.publishErr != nil {
 		return ch.publishErr
 	}
-	ch.published = append(ch.published, fakePublish{exchange: exchange, key: key, body: msg.Body})
+	ch.published = append(ch.published, fakePublish{exchange: exchange, key: key, body: msg.Body, headers: msg.Headers})
 	return nil
 }
 
@@ -438,9 +439,11 @@ func TestConsumer_NackRequeueOnSettleFailure(t *testing.T) {
 
 	require.NoError(t, svr.Start(context.Background()))
 	ch.deliveries <- amqp.Delivery{DeliveryTag: 1, Body: []byte("poison")}
+	// 后续正常消息：安置失败不得阻塞循环（毒丸 Nack 后照常 Ack）
+	ch.deliveries <- amqp.Delivery{DeliveryTag: 2, Body: []byte("next")}
 
 	deadline := time.Now().Add(3 * time.Second)
-	for handler.settleCalls.Load() < 1 && time.Now().Before(deadline) {
+	for (handler.settleCalls.Load() < 1 || len(ch.acked) < 1) && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -449,10 +452,12 @@ func TestConsumer_NackRequeueOnSettleFailure(t *testing.T) {
 
 	ch.mu.Lock()
 	nacked := append([]fakeNackRecord{}, ch.nacked...)
+	acked := append([]uint64{}, ch.acked...)
 	ch.mu.Unlock()
 	require.Len(t, nacked, 1, "安置失败消息应 Nack 一次")
 	assert.Equal(t, uint64(1), nacked[0].tag)
 	assert.True(t, nacked[0].requeue, "安置失败应 requeue 重投")
+	assert.Contains(t, acked, uint64(2), "后续正常消息应照常 Ack（循环不因安置失败阻塞）")
 }
 
 // TestConsumer_NoAckOnContextCancel 停机中断处理（ctx 取消时 OnMessage 返回
@@ -556,16 +561,20 @@ func TestConsumer_MaxRetryDefault(t *testing.T) {
 	assert.Equal(t, 0, eng2.opt.maxRetry, "WithMaxRetry(0) 显式不重试不被缺省吞掉")
 }
 
-// rabbitDeadFailHandler 恒失败 + 死信安置恒失败（安置失败注入）
+// rabbitDeadFailHandler 毒丸消息失败 + 死信安置恒失败（安置失败注入）；
+// 其余消息正常成功（验证安置失败不阻塞后续消费）
 type rabbitDeadFailHandler struct {
 	handlerCalls atomic.Int32
 	settleCalls  atomic.Int32
 	dlErr        error
 }
 
-func (h *rabbitDeadFailHandler) Handle(_ context.Context, _ types.Message) error {
+func (h *rabbitDeadFailHandler) Handle(_ context.Context, msg types.Message) error {
 	h.handlerCalls.Add(1)
-	return errors.New("always fail")
+	if string(msg.Data) == "poison" {
+		return errors.New("poison fail")
+	}
+	return nil
 }
 
 func (h *rabbitDeadFailHandler) OnDeadLetter(_ context.Context, _ types.Message, _ error) error {
