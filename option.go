@@ -25,6 +25,7 @@ type consumerConfig struct {
 	reconnectBackoff retry.BackoffStrategy
 	failedHandler    types.FailedHandlerFunc
 	panicHandler     func(any)
+	prefetchCount    int
 	consumers        []ConsumerRegistration
 }
 
@@ -120,5 +121,13 @@ func WithConsumer(queue string, handler IHandler) ConsumerOption {
 func WithConsumerLogger(l *slog.Logger) ConsumerOption {
 	return func(c *consumerConfig) {
 		c.logger = l
+	}
+}
+
+// WithPrefetchCount 设置消费预取上限（QoS）：单通道未确认消息数有界，
+// 防毒丸重试期间内存无界积压。缺省 10；<=0 视为缺省。
+func WithPrefetchCount(n int) ConsumerOption {
+	return func(c *consumerConfig) {
+		c.prefetchCount = n
 	}
 }

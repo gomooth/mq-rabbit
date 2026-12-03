@@ -34,13 +34,17 @@ func (c *fakeConn) Channel() (IChannel, error) {
 func (c *fakeConn) Close() error { return nil }
 
 type fakeChannel struct {
-	mu         sync.Mutex
-	declared   []string
-	binds      []fakeBind
-	deliveries chan amqp.Delivery
-	published  []fakePublish
-	consumed   []string
-	publishErr error // 非空时 PublishWithContext 失败（错误路径测试注入）
+	mu                sync.Mutex
+	declared          []string
+	binds             []fakeBind
+	deliveries        chan amqp.Delivery
+	published         []fakePublish
+	consumed          []string
+	consumedWithAutoAck []bool // 每次 Consume 的 autoAck 参数
+	qosCalls          []int   // 每次 Qos 的 prefetchCount
+	acked             []uint64
+	nacked            []fakeNackRecord
+	publishErr        error // 非空时 PublishWithContext 失败（错误路径测试注入）
 }
 
 type fakeBind struct {
@@ -70,7 +74,29 @@ func (ch *fakeChannel) Consume(queue, consumer string, autoAck, exclusive, noLoc
 	ch.mu.Lock()
 	defer ch.mu.Unlock()
 	ch.consumed = append(ch.consumed, queue)
+	ch.consumedWithAutoAck = append(ch.consumedWithAutoAck, autoAck)
 	return ch.deliveries, nil
+}
+
+func (ch *fakeChannel) Qos(prefetchCount, prefetchSize int, global bool) error {
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+	ch.qosCalls = append(ch.qosCalls, prefetchCount)
+	return nil
+}
+
+func (ch *fakeChannel) Ack(tag uint64, multiple bool) error {
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+	ch.acked = append(ch.acked, tag)
+	return nil
+}
+
+func (ch *fakeChannel) Nack(tag uint64, multiple, requeue bool) error {
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+	ch.nacked = append(ch.nacked, fakeNackRecord{tag: tag, requeue: requeue})
+	return nil
 }
 
 func (ch *fakeChannel) PublishWithContext(ctx context.Context, exchange, key string, mandatory, immediate bool, msg amqp.Publishing) error {
@@ -359,4 +385,190 @@ func registrationMetrics(t *testing.T, s retryStrategy) *metrics.ConsumerMetrics
 	m := s.Metrics()
 	require.NotNil(t, m, "策略应持有非 nil 的 ConsumerMetrics 实例")
 	return m
+}
+
+// ---------------------------------------------------------------------------
+// manual-ack + QoS（消费完成判定的 rabbit 原生形态）
+// ---------------------------------------------------------------------------
+
+// fakeQos / fakeAck 记录（manual-ack 断言用）
+type fakeNackRecord struct {
+	tag     uint64
+	requeue bool
+}
+
+// TestConsumer_ManualAckOnSuccess 消费成功 → Ack 恰一次、无 Nack
+func TestConsumer_ManualAckOnSuccess(t *testing.T) {
+	var received atomic.Int32
+	ch, svr := newTestConsumer(t,
+		WithConsumer("ack-queue", types.FuncHandler(func(ctx context.Context, msg types.Message) error {
+			received.Add(1)
+			return nil
+		})),
+	)
+
+	require.NoError(t, svr.Start(context.Background()))
+	ch.deliveries <- amqp.Delivery{DeliveryTag: 7, Body: []byte("hello")}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for received.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = svr.Shutdown(shutdownCtx)
+
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+	assert.Equal(t, []uint64{7}, ch.acked, "成功消息应 Ack 恰一次")
+	assert.Empty(t, ch.nacked, "成功消息不应 Nack")
+	assert.Contains(t, ch.consumedWithAutoAck, false, "订阅必须 autoAck=false")
+}
+
+// TestConsumer_NackRequeueOnSettleFailure 安置失败（死信处理器返回错误）
+// → Nack(requeue=true) 重投；后续消息照常处理
+func TestConsumer_NackRequeueOnSettleFailure(t *testing.T) {
+	dlFailErr := errors.New("failedstore down")
+	handler := &rabbitDeadFailHandler{dlErr: dlFailErr}
+	ch, svr := newTestConsumer(t,
+		WithConsumer("nack-queue", handler),
+		WithMaxRetry(0), // 首次失败即耗尽转安置
+		WithBackoff(&retry.FixedDelay{Wait: time.Millisecond}),
+	)
+
+	require.NoError(t, svr.Start(context.Background()))
+	ch.deliveries <- amqp.Delivery{DeliveryTag: 1, Body: []byte("poison")}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for handler.settleCalls.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = svr.Shutdown(shutdownCtx)
+
+	ch.mu.Lock()
+	nacked := append([]fakeNackRecord{}, ch.nacked...)
+	ch.mu.Unlock()
+	require.Len(t, nacked, 1, "安置失败消息应 Nack 一次")
+	assert.Equal(t, uint64(1), nacked[0].tag)
+	assert.True(t, nacked[0].requeue, "安置失败应 requeue 重投")
+}
+
+// TestConsumer_NoAckOnContextCancel 停机中断处理（ctx 取消时 OnMessage 返回
+// 错误）→ 不 Ack 不 Nack，unacked 消息由 broker 重投
+func TestConsumer_NoAckOnContextCancel(t *testing.T) {
+	var gotTag atomic.Int64
+	ctx, cancel := context.WithCancel(context.Background())
+
+	ch := &fakeChannel{deliveries: make(chan amqp.Delivery, 8)}
+	svr := NewConsumer(
+		WithAMQPConn(&fakeConn{ch: ch}),
+		WithConsumer("cancel-queue", types.FuncHandler(func(ctx context.Context, msg types.Message) error {
+			gotTag.Store(1)
+			cancel() // 停机开始，处理被打断
+			return ctx.Err()
+		})),
+		WithMaxRetry(0),
+	)
+	require.NoError(t, svr.Start(ctx))
+	ch.deliveries <- amqp.Delivery{DeliveryTag: 3, Body: []byte("bye")}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for gotTag.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	shutdownCtx, scancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer scancel()
+	_ = svr.Shutdown(shutdownCtx)
+
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+	assert.Empty(t, ch.acked, "停机中断的消息不得 Ack（broker 重投）")
+	assert.Empty(t, ch.nacked, "停机中断的消息不得 Nack")
+}
+
+// TestConsumer_PrefetchApplied 订阅前应设置 QoS（prefetch 有界）
+func TestConsumer_PrefetchApplied(t *testing.T) {
+	ch, svr := newTestConsumer(t,
+		WithConsumer("qos-queue", types.FuncHandler(func(ctx context.Context, msg types.Message) error {
+			return nil
+		})),
+		WithPrefetchCount(3),
+	)
+	require.NoError(t, svr.Start(context.Background()))
+
+	ch.deliveries <- amqp.Delivery{DeliveryTag: 1, Body: []byte("m")}
+	deadline := time.Now().Add(2 * time.Second)
+	for len(ch.acked) < 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = svr.Shutdown(shutdownCtx)
+
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+	require.Contains(t, ch.qosCalls, 3, "WithPrefetchCount 应生效")
+}
+
+// TestConsumer_PrefetchDefault 未配置时 QoS 用缺省 10
+func TestConsumer_PrefetchDefault(t *testing.T) {
+	ch, svr := newTestConsumer(t,
+		WithConsumer("qos-default-queue", types.FuncHandler(func(ctx context.Context, msg types.Message) error {
+			return nil
+		})),
+	)
+	require.NoError(t, svr.Start(context.Background()))
+
+	ch.deliveries <- amqp.Delivery{DeliveryTag: 1, Body: []byte("m")}
+	deadline := time.Now().Add(2 * time.Second)
+	for len(ch.acked) < 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = svr.Shutdown(shutdownCtx)
+
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+	require.Contains(t, ch.qosCalls, 10, "缺省 prefetch 应为 10")
+}
+
+// TestConsumer_MaxRetryDefault 构造缺省 maxRetry=3（对齐四引擎）
+func TestConsumer_MaxRetryDefault(t *testing.T) {
+	_, svr := newTestConsumer(t,
+		WithConsumer("mr-queue", types.FuncHandler(func(ctx context.Context, msg types.Message) error {
+			return nil
+		})),
+	)
+	eng := svr.(*consumerEngine)
+	assert.Equal(t, 3, eng.opt.maxRetry, "不设置时应缺省 3")
+
+	_, svr2 := newTestConsumer(t,
+		WithConsumer("mr-queue", types.FuncHandler(func(ctx context.Context, msg types.Message) error {
+			return nil
+		})),
+		WithMaxRetry(0),
+	)
+	eng2 := svr2.(*consumerEngine)
+	assert.Equal(t, 0, eng2.opt.maxRetry, "WithMaxRetry(0) 显式不重试不被缺省吞掉")
+}
+
+// rabbitDeadFailHandler 恒失败 + 死信安置恒失败（安置失败注入）
+type rabbitDeadFailHandler struct {
+	handlerCalls atomic.Int32
+	settleCalls  atomic.Int32
+	dlErr        error
+}
+
+func (h *rabbitDeadFailHandler) Handle(_ context.Context, _ types.Message) error {
+	h.handlerCalls.Add(1)
+	return errors.New("always fail")
+}
+
+func (h *rabbitDeadFailHandler) OnDeadLetter(_ context.Context, _ types.Message, _ error) error {
+	h.settleCalls.Add(1)
+	return h.dlErr
 }

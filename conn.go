@@ -18,12 +18,15 @@ type IConn interface {
 	Close() error
 }
 
-// IChannel 驱动用到的 amqp 通道最小面（declare/bind/consume/publish）。
+// IChannel 驱动用到的 amqp 通道最小面（declare/bind/consume/publish/手动确认）。
 type IChannel interface {
 	QueueDeclare(name string, durable, autoDelete, exclusive, noWait bool, args amqp.Table) (amqp.Queue, error)
 	QueueBind(queue, key, exchange string, noWait bool, args amqp.Table) error
 	Consume(queue, consumer string, autoAck, exclusive, noLocal, noWait bool, args amqp.Table) (<-chan amqp.Delivery, error)
 	PublishWithContext(ctx context.Context, exchange, key string, mandatory, immediate bool, msg amqp.Publishing) error
+	Qos(prefetchCount, prefetchSize int, global bool) error
+	Ack(tag uint64, multiple bool) error
+	Nack(tag uint64, multiple, requeue bool) error
 	Close() error
 }
 
@@ -57,6 +60,18 @@ func (a *channelAdapter) Consume(queue, consumer string, autoAck, exclusive, noL
 
 func (a *channelAdapter) PublishWithContext(ctx context.Context, exchange, key string, mandatory, immediate bool, msg amqp.Publishing) error {
 	return a.ch.PublishWithContext(ctx, exchange, key, mandatory, immediate, msg)
+}
+
+func (a *channelAdapter) Qos(prefetchCount, prefetchSize int, global bool) error {
+	return a.ch.Qos(prefetchCount, prefetchSize, global)
+}
+
+func (a *channelAdapter) Ack(tag uint64, multiple bool) error {
+	return a.ch.Ack(tag, multiple)
+}
+
+func (a *channelAdapter) Nack(tag uint64, multiple, requeue bool) error {
+	return a.ch.Nack(tag, multiple, requeue)
 }
 
 func (a *channelAdapter) Close() error { return a.ch.Close() }

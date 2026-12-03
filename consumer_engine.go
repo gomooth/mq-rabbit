@@ -15,6 +15,7 @@ import (
 	"github.com/gomooth/mq/metrics"
 	"github.com/gomooth/mq/types"
 	"github.com/gomooth/xerror"
+	"go.opentelemetry.io/otel/codes"
 )
 
 const maxConsumeErrors = 50
@@ -299,7 +300,21 @@ func (e *consumerEngine) consumeLoop(ctx context.Context, qc queueConsumer) {
 			}
 		}
 
-		deliveries, err := ch.Consume(qc.queueName, "", true, false, false, false, nil)
+		// QoS：单通道未确认消息有界（毒丸重试期间不无界积压）
+		prefetch := e.opt.prefetchCount
+		if prefetch <= 0 {
+			prefetch = 10
+		}
+		if err := ch.Qos(prefetch, 0, false); err != nil {
+			if !e.reconnect(ctx, backoff, gen, err) {
+				return
+			}
+			continue
+		}
+
+		// manual-ack：消费完成判定由策略透传（nil=完成），broker 层
+		// 未确认消息在连接断开/进程崩溃后重投——at-least-once 关键路径
+		deliveries, err := ch.Consume(qc.queueName, "", false, false, false, false, nil)
 		if err != nil {
 			if !e.reconnect(ctx, backoff, gen, err) {
 				return
@@ -324,11 +339,30 @@ func (e *consumerEngine) consumeLoop(ctx context.Context, qc queueConsumer) {
 				}
 
 				spanCtx, span := tracer.Start(ctx, fmt.Sprintf("consume:%s", qc.queueName))
-				_ = d
 				if err := qc.strategy.OnMessage(spanCtx, qc.queueName, d.Body); err != nil {
-					e.Logger.Error("rabbitmq consume error", "queue", qc.queueName, "err", err)
+					span.RecordError(err)
+					span.SetStatus(codes.Error, err.Error())
+					span.End()
+					if ctx.Err() != nil {
+						// 停机窗口：不确认不拒绝，unacked 消息由 broker 重投
+						return
+					}
+					// 消费未完成（安置失败）：拒绝并重回队列，等待安置恢复后重投
+					e.Logger.Error("rabbitmq consume settle failed, message nacked for redelivery",
+						"queue", qc.queueName, "err", err.Error())
+					if nackErr := ch.Nack(d.DeliveryTag, false, true); nackErr != nil {
+						e.Logger.Warn("rabbitmq nack failed", "queue", qc.queueName, "err", nackErr.Error())
+					}
+				} else {
+					span.SetStatus(codes.Ok, "")
+					span.End()
+					// 消费完成（处理成功或耗尽且已安置）：确认移除
+					if ackErr := ch.Ack(d.DeliveryTag, false); ackErr != nil {
+						// 确认失败：连接将断开重连，unacked 消息由 broker 重投
+						e.Logger.Warn("rabbitmq ack failed, message will be redelivered",
+							"queue", qc.queueName, "err", ackErr.Error())
+					}
 				}
-				span.End()
 			}
 		}
 	}
