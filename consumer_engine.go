@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/gomooth/mq/metrics"
 	"github.com/gomooth/mq/types"
 	"github.com/gomooth/xerror"
+	amqp "github.com/rabbitmq/amqp091-go"
 	"go.opentelemetry.io/otel/codes"
 )
 
@@ -261,14 +263,74 @@ func (e *consumerEngine) Shutdown(ctx context.Context) error {
 	return nil
 }
 
+// panicBackoff 消息级 panic 后的最小退避（包级变量供测试缩短注入）：
+// 循环继续消费（就地消化），防 broker 立即重推毒消息形成热循环。
+var panicBackoff = time.Second
+
+// handleDelivery 单条消息处理（span 终态与 panic 消化内聚于此）：
+//   - 从消息 headers 提取链路上下文并建消费 span；
+//   - handler panic：span 标记 Error → 落 panic 日志（限频防毒消息刷屏，
+//     ErrorContext 携 span ctx——链路开启时行尾自动带 trace_id）→ span.End
+//     → 返回 (哨兵 err, true)——循环侧统一走「未完成 → Nack 重投」路径
+//     （停机窗口由循环的 ctx 检查拦下不 Nack），之后最小退避、循环继续
+//     （推送模式循环不死即自愈，无需 SafeGoRestart）；
+//   - 非 panic：按 OnMessage 结果标记 span 终态后返回。
+func (e *consumerEngine) handleDelivery(ctx context.Context, qc queueConsumer, d amqp.Delivery) (err error, panicked bool) {
+	msgCtx := propagateFromDelivery(ctx, d)
+	tracer := telemetry.Tracer("mq.rabbitmq.consumer")
+	spanCtx, span := tracer.Start(msgCtx, fmt.Sprintf("consume:%s", qc.queueName))
+	// defer 执行倒序：recover 闭包 → span.End → 退避——日志时 span 在录
+	//（Injector 注入 trace_id 前提）、退避时 span 已 End（时长不被灌水），
+	// 且退避可被停机 ctx 即时打断（不硬睡）。
+	backoffNeeded := false
+	defer func() {
+		if backoffNeeded {
+			select {
+			case <-ctx.Done():
+			case <-time.After(panicBackoff):
+			}
+		}
+	}()
+	defer span.End()
+
+	err = func() (err error) {
+		defer func() {
+			if r := recover(); r != nil {
+				panicked = true
+				backoffNeeded = true
+				err = fmt.Errorf("handler panicked: %v", r)
+				span.RecordError(err)
+				span.SetStatus(codes.Error, err.Error())
+				if logutil.ShouldEmit("panic:rabbitmq:"+qc.queueName, 256) {
+					e.Logger.ErrorContext(spanCtx, "rabbitmq consume handler panic",
+						"queue", qc.queueName,
+						"panic", r,
+						"stack", string(debug.Stack()),
+					)
+				}
+			}
+		}()
+		return qc.strategy.OnMessage(spanCtx, qc.queueName, d.Body)
+	}()
+
+	if panicked {
+		return err, true
+	}
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return err, false
+	}
+	span.SetStatus(codes.Ok, "")
+	return nil, false
+}
+
 // consumeLoop 单队列推送消费循环：chan 关闭/Consume error → 重连（backoff）→ 重新订阅。
 func (e *consumerEngine) consumeLoop(ctx context.Context, qc queueConsumer) {
-	tracer := telemetry.Tracer("mq.rabbitmq.consumer")
 	backoff := e.opt.reconnectBackoff
 	if backoff == nil {
 		backoff = &retry.ExponentialDelay{Base: time.Second, Max: 5 * time.Minute}
 	}
-
 	for {
 		if ctx.Err() != nil {
 			return
@@ -339,25 +401,20 @@ func (e *consumerEngine) consumeLoop(ctx context.Context, qc queueConsumer) {
 				}
 
 				// 从消息 headers 提取链路上下文（生产侧注入的 W3C TraceContext）
-				msgCtx := propagateFromDelivery(ctx, d)
-				spanCtx, span := tracer.Start(msgCtx, fmt.Sprintf("consume:%s", qc.queueName))
-				if err := qc.strategy.OnMessage(spanCtx, qc.queueName, d.Body); err != nil {
-					span.RecordError(err)
-					span.SetStatus(codes.Error, err.Error())
-					span.End()
+				if err, panicked := e.handleDelivery(ctx, qc, d); err != nil {
 					if ctx.Err() != nil {
 						// 停机窗口：不确认不拒绝，unacked 消息由 broker 重投
 						return
 					}
-					// 消费未完成（安置失败）：拒绝并重回队列，等待安置恢复后重投
-					e.Logger.Error("rabbitmq consume settle failed, message nacked for redelivery",
-						"queue", qc.queueName, "err", err.Error())
+					if !panicked {
+						// 消费未完成（安置失败）：拒绝并重回队列，等待安置恢复后重投
+						e.Logger.Error("rabbitmq consume settle failed, message nacked for redelivery",
+							"queue", qc.queueName, "err", err.Error())
+					}
 					if nackErr := ch.Nack(d.DeliveryTag, false, true); nackErr != nil {
 						e.Logger.Warn("rabbitmq nack failed", "queue", qc.queueName, "err", nackErr.Error())
 					}
 				} else {
-					span.SetStatus(codes.Ok, "")
-					span.End()
 					// 消费完成（处理成功或耗尽且已安置）：确认移除
 					if ackErr := ch.Ack(d.DeliveryTag, false); ackErr != nil {
 						// 确认失败：连接将断开重连，unacked 消息由 broker 重投
