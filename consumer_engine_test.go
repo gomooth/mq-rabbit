@@ -47,6 +47,15 @@ type fakeChannel struct {
 	nackedAt            []time.Time  // 每次 Nack 的发生时刻（安置节流断言用）
 	publishErr          error        // 非空时 PublishWithContext 失败（错误路径测试注入）
 	declarePanicFirstN  atomic.Int32 // >0 时前 N 次 QueueDeclare panic（消费循环体 panic 注入，测试专用）
+
+	// --- publisher confirm / 退回模拟（broker 侧行为）---
+	confirmMode    bool                   // Confirm() 调用后置位：未置位不发确认（对齐真 broker——无 confirm 模式无确认）
+	confirmSeq     uint64                 // 确认 delivery tag 序号（Confirm() 时归零：新通道重新计数）
+	confirmCh      chan amqp.Confirmation // NotifyPublish 注册的监听（单注册位）
+	returnCh       chan amqp.Return       // NotifyReturn 注册的监听
+	confirmSilent  bool                   // 置位则只记录不确认（确认超时用例注入）
+	unroutable     bool                   // 置位则发布被视为不可路由：mandatory 时退回（NO_ROUTE）再确认
+	confirmDieOnce bool                   // 置位则下次发布后不确认、直接关闭两监听（broker 在确认前死亡：通道关闭连带监听 chan 关闭，对齐 amqp091 库语义）
 }
 
 type fakeBind struct {
@@ -55,6 +64,7 @@ type fakeBind struct {
 
 type fakePublish struct {
 	exchange, key string
+	mandatory     bool
 	body          []byte
 	headers       amqp.Table
 }
@@ -108,13 +118,80 @@ func (ch *fakeChannel) Nack(tag uint64, multiple, requeue bool) error {
 	return nil
 }
 
-func (ch *fakeChannel) PublishWithContext(ctx context.Context, exchange, key string, mandatory, immediate bool, msg amqp.Publishing) error {
+// Confirm 模拟置 publisher confirm 模式：此后每条发布回一条确认
+// （confirmSilent 除外）；确认序号按通道重新计数（对齐真 broker
+// 每通道 delivery tag 从 1 重排）。
+func (ch *fakeChannel) Confirm(noWait bool) error {
 	ch.mu.Lock()
 	defer ch.mu.Unlock()
+	ch.confirmMode = true
+	ch.confirmSeq = 0
+	return nil
+}
+
+// NotifyPublish 记录确认监听（单注册位——驱动侧每通道恰注册一次）。
+func (ch *fakeChannel) NotifyPublish(c chan amqp.Confirmation) chan amqp.Confirmation {
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+	ch.confirmCh = c
+	return c
+}
+
+// NotifyReturn 记录退回监听（同上单注册位）。
+func (ch *fakeChannel) NotifyReturn(c chan amqp.Return) chan amqp.Return {
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+	ch.returnCh = c
+	return c
+}
+
+func (ch *fakeChannel) PublishWithContext(ctx context.Context, exchange, key string, mandatory, immediate bool, msg amqp.Publishing) error {
+	ch.mu.Lock()
 	if ch.publishErr != nil {
-		return ch.publishErr
+		err := ch.publishErr
+		ch.mu.Unlock()
+		return err
 	}
-	ch.published = append(ch.published, fakePublish{exchange: exchange, key: key, body: msg.Body, headers: msg.Headers})
+	ch.published = append(ch.published, fakePublish{
+		exchange: exchange, key: key, mandatory: mandatory,
+		body: msg.Body, headers: msg.Headers,
+	})
+	sendConfirm := ch.confirmMode && !ch.confirmSilent && !ch.confirmDieOnce
+	var seq uint64
+	if sendConfirm {
+		ch.confirmSeq++
+		seq = ch.confirmSeq
+	}
+	dieOnce := ch.confirmDieOnce
+	ch.confirmDieOnce = false
+	unroutable := ch.unroutable && mandatory
+	confirmCh, returnCh := ch.confirmCh, ch.returnCh
+	ch.mu.Unlock()
+
+	if dieOnce {
+		// broker 在发布后、确认前死亡：通道关闭，两监听 chan 随之关闭
+		if confirmCh != nil {
+			close(confirmCh)
+		}
+		if returnCh != nil {
+			close(returnCh)
+		}
+		return nil
+	}
+
+	// 模拟 broker：不可路由先退回（basic.return）再确认（basic.ack）——
+	// 退回仅对 mandatory 发布发生（否则 broker 直接丢弃不退回）
+	if unroutable && returnCh != nil {
+		returnCh <- amqp.Return{
+			ReplyCode:  312,
+			ReplyText:  "NO_ROUTE",
+			Exchange:   exchange,
+			RoutingKey: key,
+		}
+	}
+	if sendConfirm && confirmCh != nil {
+		confirmCh <- amqp.Confirmation{DeliveryTag: seq, Ack: true}
+	}
 	return nil
 }
 
