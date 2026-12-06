@@ -44,7 +44,9 @@ type fakeChannel struct {
 	qosCalls            []int  // 每次 Qos 的 prefetchCount
 	acked               []uint64
 	nacked              []fakeNackRecord
-	publishErr          error // 非空时 PublishWithContext 失败（错误路径测试注入）
+	nackedAt            []time.Time  // 每次 Nack 的发生时刻（安置节流断言用）
+	publishErr          error        // 非空时 PublishWithContext 失败（错误路径测试注入）
+	declarePanicFirstN  atomic.Int32 // >0 时前 N 次 QueueDeclare panic（消费循环体 panic 注入，测试专用）
 }
 
 type fakeBind struct {
@@ -58,6 +60,11 @@ type fakePublish struct {
 }
 
 func (ch *fakeChannel) QueueDeclare(name string, durable, autoDelete, exclusive, noWait bool, args amqp.Table) (amqp.Queue, error) {
+	// 循环体 panic 注入：检查置于取锁前——panic 上抛时不持有 mu，
+	// 自愈重启轮复用同一 fake 不会死锁
+	if n := ch.declarePanicFirstN.Add(-1); n >= 0 {
+		panic("fake queue declare panic: loop body injection")
+	}
 	ch.mu.Lock()
 	defer ch.mu.Unlock()
 	ch.declared = append(ch.declared, name)
@@ -97,6 +104,7 @@ func (ch *fakeChannel) Nack(tag uint64, multiple, requeue bool) error {
 	ch.mu.Lock()
 	defer ch.mu.Unlock()
 	ch.nacked = append(ch.nacked, fakeNackRecord{tag: tag, requeue: requeue})
+	ch.nackedAt = append(ch.nackedAt, time.Now())
 	return nil
 }
 
@@ -118,6 +126,14 @@ func newTestConsumer(t *testing.T, opts ...ConsumerOption) (*fakeChannel, mq.ICo
 	ch := &fakeChannel{deliveries: make(chan amqp.Delivery, 8)}
 	opts = append([]ConsumerOption{WithAMQPConn(&fakeConn{ch: ch})}, opts...)
 	return ch, NewConsumer(opts...)
+}
+
+// ackedCount 加锁读取已确认数（轮询等待用——裸读 len(ch.acked) 与消费
+// 循环的并发写构成数据竞争）。
+func (ch *fakeChannel) ackedCount() int {
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+	return len(ch.acked)
 }
 
 // TestConsumerConsumeSuccess 推送模型：Consume chan 供消息 → handler 收到
@@ -350,6 +366,45 @@ func (c *countingConn) Close() error {
 	return c.IConn.Close()
 }
 
+// TestConsumeLoopRestartThenShutdownNoNegativeCounter 消费循环体（订阅路径，
+// 非消息级 handler）panic 一次 → SafeGoRestart 自愈重启 → Cancel 停机 →
+// WG.Wait 收尾不崩溃：引擎侧若在 SafeGoRestart 之外手工 WG 计账，与内核每轮
+// Add/Done（mq/engine runGuarded）叠加会使重启轮收尾 Done 比 Add 多 1——
+// sync: negative WaitGroup counter 进程级 panic。注入缝 = fake 的 QueueDeclare
+// 首次调用 panic（consumeLoop 循环体内的真实调用点，消息级 handler 不涉及）。
+func TestConsumeLoopRestartThenShutdownNoNegativeCounter(t *testing.T) {
+	ch, svr := newTestConsumer(t,
+		WithConsumer("restart-queue", types.FuncHandler(func(context.Context, types.Message) error {
+			return nil
+		})),
+	)
+	// 循环体 panic 注入：仅首次 QueueDeclare panic（一轮 panic → 一轮重启）
+	ch.declarePanicFirstN.Store(1)
+
+	require.NoError(t, svr.Start(context.Background()))
+
+	// 等重启轮跑起来：首轮 panic 发生在 QueueDeclare（Consume 之前），故
+	// consumed 非空 = 自愈重启轮已越过 panic 点完成重订阅、进入推送循环阻塞
+	deadline := time.Now().Add(5 * time.Second)
+	consumed := 0
+	for {
+		ch.mu.Lock()
+		consumed = len(ch.consumed)
+		ch.mu.Unlock()
+		if consumed >= 1 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	require.GreaterOrEqual(t, consumed, 1, "自愈重启轮应完成重订阅（首轮循环体 panic 后队列不停摆）")
+
+	// Cancel 停机 → WG.Wait 收尾（Shutdown 内先 cancel 再 Wait）：双计账形态下
+	// 重启轮收尾的第二次 Done 将计数打成负——此处进程崩溃（negative WaitGroup counter）
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, svr.Shutdown(shutdownCtx))
+}
+
 // TestConsumer_EngineMetricsUnset 引擎级不再挂接 ConsumerMetrics（Base.Metrics 字段保留；
 // 本仓 producer 不经 engine.Base，独立结构无指标字段，故无其他消费方）。
 func TestConsumer_EngineMetricsUnset(t *testing.T) {
@@ -443,7 +498,7 @@ func TestConsumer_NackRequeueOnSettleFailure(t *testing.T) {
 	ch.deliveries <- amqp.Delivery{DeliveryTag: 2, Body: []byte("next")}
 
 	deadline := time.Now().Add(3 * time.Second)
-	for (handler.settleCalls.Load() < 1 || len(ch.acked) < 1) && time.Now().Before(deadline) {
+	for (handler.settleCalls.Load() < 1 || ch.ackedCount() < 1) && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -506,7 +561,7 @@ func TestConsumer_PrefetchApplied(t *testing.T) {
 
 	ch.deliveries <- amqp.Delivery{DeliveryTag: 1, Body: []byte("m")}
 	deadline := time.Now().Add(2 * time.Second)
-	for len(ch.acked) < 1 && time.Now().Before(deadline) {
+	for ch.ackedCount() < 1 && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -529,7 +584,7 @@ func TestConsumer_PrefetchDefault(t *testing.T) {
 
 	ch.deliveries <- amqp.Delivery{DeliveryTag: 1, Body: []byte("m")}
 	deadline := time.Now().Add(2 * time.Second)
-	for len(ch.acked) < 1 && time.Now().Before(deadline) {
+	for ch.ackedCount() < 1 && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -580,4 +635,258 @@ func (h *rabbitDeadFailHandler) Handle(_ context.Context, msg types.Message) err
 func (h *rabbitDeadFailHandler) OnDeadLetter(_ context.Context, _ types.Message, _ error) error {
 	h.settleCalls.Add(1)
 	return h.dlErr
+}
+
+// ---------------------------------------------------------------------------
+// 注册契约 / 停机权威序 / 安置失败节流
+// ---------------------------------------------------------------------------
+
+// TestRegisterInvalidArgsReturnsError 注册参数非法（空队列名/nil handler）
+// 应显式返回 error，而非仅记日志静默丢弃（对齐 IConsumeServer 契约与
+// kafka/redis/httpsqs 引擎先例：静默丢弃会让队列零消费者、消费静默停摆）。
+func TestRegisterInvalidArgsReturnsError(t *testing.T) {
+	handler := types.FuncHandler(func(ctx context.Context, msg types.Message) error {
+		return nil
+	})
+
+	t.Run("empty queue", func(t *testing.T) {
+		_, svr := newTestConsumer(t)
+		err := svr.Register("", handler)
+		require.Error(t, err, "空队列名注册应显式报错")
+		assert.Contains(t, err.Error(), "queue")
+		assert.Equal(t, uint(0), svr.Count(), "非法注册不得计入消费者")
+	})
+
+	t.Run("nil handler", func(t *testing.T) {
+		_, svr := newTestConsumer(t)
+		err := svr.Register("q1", nil)
+		require.Error(t, err, "nil handler 注册应显式报错")
+		assert.Contains(t, err.Error(), "handler")
+		assert.Equal(t, uint(0), svr.Count(), "非法注册不得计入消费者")
+	})
+}
+
+// orderChannel / orderConn 停机序观测注入：记录 Ack 与 conn.Close 的发生
+// 时刻，断言「消费循环退净（含在途消息 Ack）先于连接关闭」。
+type orderChannel struct {
+	*fakeChannel
+	ackAt chan time.Time
+}
+
+func (c *orderChannel) Ack(tag uint64, multiple bool) error {
+	c.ackAt <- time.Now()
+	return c.fakeChannel.Ack(tag, multiple)
+}
+
+type orderConn struct {
+	ch      *orderChannel
+	closeAt chan time.Time
+}
+
+func (c *orderConn) Channel() (IChannel, error) { return c.ch, nil }
+func (c *orderConn) Close() error {
+	c.closeAt <- time.Now()
+	return nil
+}
+
+// TestShutdownOrderWaitsLoopBeforeClose 停机权威序守护：
+// Cancel → 等消费循环退净（WG.Wait）→ 失败回调带超时排空 → conn.Close。
+// 现行序连接先关、循环后收：停机窗口内 handler 成功但 Ack 未发的消息，
+// Ack 打在已关连接上——broker 必重投，处理成功的消息确定性双投一次
+// （mq-redis 同场景刻意反序，先等在途再关）；失败回调等待先于循环退出：
+// 计数为零时空返回，漏掉停机窗口内调度的末批安置，且无 ctx 无超时。
+func TestShutdownOrderWaitsLoopBeforeClose(t *testing.T) {
+	t.Run("in-flight Ack precedes conn close", func(t *testing.T) {
+		handlerEntered := make(chan struct{})
+		releaseHandler := make(chan struct{})
+		ackAt := make(chan time.Time, 1)
+		closeAt := make(chan time.Time, 1)
+
+		fch := &fakeChannel{deliveries: make(chan amqp.Delivery, 8)}
+		conn := &orderConn{ch: &orderChannel{fakeChannel: fch, ackAt: ackAt}, closeAt: closeAt}
+		svr := NewConsumer(
+			WithAMQPConn(conn),
+			WithConsumer("shutdown-order", types.FuncHandler(func(ctx context.Context, msg types.Message) error {
+				close(handlerEntered)
+				<-releaseHandler
+				return nil // 停机窗口内处理成功，Ack 待发
+			})),
+		)
+
+		require.NoError(t, svr.Start(context.Background()))
+		fch.deliveries <- amqp.Delivery{DeliveryTag: 42, Body: []byte("m")}
+		<-handlerEntered
+
+		shutdownReturned := make(chan struct{})
+		go func() {
+			_ = svr.Shutdown(context.Background())
+			close(shutdownReturned)
+		}()
+
+		// 给现行反序留足「先关连接再等循环」的时间窗（权威序此时停在等循环退净上）
+		time.Sleep(300 * time.Millisecond)
+		close(releaseHandler)
+
+		var ackTime, closeTime time.Time
+		select {
+		case ackTime = <-ackAt:
+		case <-time.After(5 * time.Second):
+			t.Fatal("超时等待 Ack")
+		}
+		select {
+		case closeTime = <-closeAt:
+		case <-time.After(5 * time.Second):
+			t.Fatal("超时等待 conn.Close")
+		}
+		select {
+		case <-shutdownReturned:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Shutdown 未在超时内返回")
+		}
+
+		assert.True(t, ackTime.Before(closeTime),
+			"停机应先等消费循环退净（含在途消息 Ack）再关连接——先关会让停机窗口内处理完成的消息 Ack 落在已死连接上，broker 必重投（确定性双投一次）：Ack %v，Close %v",
+			ackTime, closeTime)
+	})
+
+	t.Run("failed callback drained before Shutdown returns", func(t *testing.T) {
+		handlerEntered := make(chan struct{})
+		releaseHandler := make(chan struct{})
+		releaseFailed := make(chan struct{})
+		failedDone := make(chan time.Time, 1)
+
+		ch, svr := newTestConsumer(t,
+			WithConsumer("shutdown-drain", types.FuncHandler(func(ctx context.Context, msg types.Message) error {
+				close(handlerEntered)
+				<-releaseHandler
+				return nil
+			})),
+			WithFailedHandler(func(ctx context.Context, msg types.Message, err error) {
+				<-releaseFailed
+				failedDone <- time.Now()
+			}),
+		)
+		eng := svr.(*consumerEngine)
+
+		require.NoError(t, svr.Start(context.Background()))
+		ch.deliveries <- amqp.Delivery{DeliveryTag: 1, Body: []byte("m1")}
+		<-handlerEntered
+
+		shutdownReturned := make(chan time.Time, 1)
+		go func() {
+			_ = svr.Shutdown(context.Background())
+			shutdownReturned <- time.Now()
+		}()
+
+		// 停机窗口内（消费循环未退净）调度末批失败回调。内核策略路径有停机
+		// 中断闸（ctx 取消后不安置），真实调度走不到这里，故经 wrapper 直投
+		// 模拟，守护引擎侧排空契约——现行序的 wrapper 等待先于循环退出，此刻
+		// 早已空返回、无人再等这批回调
+		time.Sleep(200 * time.Millisecond)
+		eng.failedWrapper.Handle(context.Background(),
+			types.NewRabbitMessage("shutdown-drain", []byte("m1")), errors.New("fail"))
+		close(releaseHandler)
+
+		// 给现行序留足「不等回调直接返回」的时间窗；权威序此时停在排空等待上
+		time.Sleep(500 * time.Millisecond)
+		close(releaseFailed)
+
+		var failedDoneAt, shutdownReturnedAt time.Time
+		select {
+		case failedDoneAt = <-failedDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("超时等待失败回调执行")
+		}
+		select {
+		case shutdownReturnedAt = <-shutdownReturned:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Shutdown 未在超时内返回")
+		}
+		assert.True(t, failedDoneAt.Before(shutdownReturnedAt),
+			"停机应先等停机窗口内调度的失败回调排空再返回：回调完成 %v，Shutdown 返回 %v",
+			failedDoneAt, shutdownReturnedAt)
+	})
+
+	t.Run("bounded wait when failed callback hangs", func(t *testing.T) {
+		failedStarted := make(chan struct{})
+		block := make(chan struct{}) // 永不关闭：模拟回调卡死
+
+		ch, svr := newTestConsumer(t,
+			WithConsumer("shutdown-hang", types.FuncHandler(func(ctx context.Context, msg types.Message) error {
+				return errors.New("always fail")
+			})),
+			WithMaxRetry(0),
+			WithBackoff(&retry.FixedDelay{Wait: time.Millisecond}),
+			WithFailedHandler(func(ctx context.Context, msg types.Message, err error) {
+				close(failedStarted)
+				<-block
+			}),
+		)
+
+		require.NoError(t, svr.Start(context.Background()))
+		ch.deliveries <- amqp.Delivery{DeliveryTag: 1, Body: []byte("m1")}
+
+		select {
+		case <-failedStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("超时等待失败回调调度")
+		}
+
+		// 回调在途且卡死：Shutdown 应受 ctx 超时保护有界返回，而非无界等待
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		defer cancel()
+
+		done := make(chan error, 1)
+		go func() {
+			done <- svr.Shutdown(shutdownCtx)
+		}()
+		select {
+		case <-done:
+			// 有界返回，停机不挂死
+		case <-time.After(3 * time.Second):
+			t.Fatal("failedHandler 卡死时 Shutdown 无界挂起（failedWrapper 等待无 ctx 无超时）")
+		}
+	})
+}
+
+// TestSettleFailureNackThrottled 安置失败节流守护：安置失败（死信安置
+// 返回错误）后、Nack 重投前置 1s 节流——broker 对 requeue 消息立即重投，
+// 安置依赖持续故障时无节流会形成消费热循环（对齐内核拉取循环的安置
+// 失败节流形态）。现行代码 Nack 立即发出，连续安置失败的重投间隔为
+// 毫秒级。
+func TestSettleFailureNackThrottled(t *testing.T) {
+	handler := &rabbitDeadFailHandler{dlErr: errors.New("failedstore down")}
+	ch, svr := newTestConsumer(t,
+		WithConsumer("nack-throttle", handler),
+		WithMaxRetry(0), // 首次失败即耗尽转安置
+		WithBackoff(&retry.FixedDelay{Wait: time.Millisecond}),
+	)
+
+	require.NoError(t, svr.Start(context.Background()))
+	// 两条安置失败消息：节流下第二次 Nack 至少在 1s 之后
+	ch.deliveries <- amqp.Delivery{DeliveryTag: 1, Body: []byte("poison")}
+	ch.deliveries <- amqp.Delivery{DeliveryTag: 2, Body: []byte("poison")}
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		ch.mu.Lock()
+		n := len(ch.nacked)
+		ch.mu.Unlock()
+		if n >= 2 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_ = svr.Shutdown(shutdownCtx)
+
+	ch.mu.Lock()
+	nackedAt := append([]time.Time{}, ch.nackedAt...)
+	ch.mu.Unlock()
+	require.Len(t, nackedAt, 2, "两条安置失败消息应各 Nack 一次")
+	gap := nackedAt[1].Sub(nackedAt[0])
+	assert.GreaterOrEqual(t, gap, time.Second,
+		"连续安置失败的 Nack 间隔应 ≥1s（节流防热循环），实际间隔 %v", gap)
 }

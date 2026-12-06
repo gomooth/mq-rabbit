@@ -25,11 +25,11 @@ producer, err := mqrabbit.NewProducer(mqrabbit.ProducerConfig{URL: "amqp://..."}
 
 | 维度 | 语义 |
 |---|---|
-| 投递保证 | at-least-once：manual-ack，handler 成功 Ack；未完成 Nack 重投 |
+| 投递保证 | at-least-once：manual-ack，handler 成功 Ack；未完成 Nack 重投（安置失败后前置 1s 节流防热循环） |
 | 重试 | 仅 Sync 策略（`RetryModeRequeue` 显式拒绝——Nack 立即重投无延迟，与 kafka/redis 语义不同） |
 | 消费自愈 | 消息级 panic 就地消化（span 标错 + 限频日志 + Nack 重投 + 最小退避）；循环体 panic 由 SafeGoRestart 兜底重启 |
 | 断线自愈 | 单飞重连（连接代际比对）；通道故障生产侧重建一次重试 |
-| 停机次序 | cancel → 在途消化（停机窗口内不 Nack 不 Ack）→ failedWrapper 排空 → **连接先关、循环后收**（在途完成消息的 ack 落在已关连接上会重投一次——at-least-once 合规重复，与 redis 的「先等在途再关」不同向） |
+| 停机次序 | cancel → 等循环退净（含在途消息 Ack）→ failedWrapper 带超时排空 → 关连接（与 redis 同向：先关会让停机窗口内处理完成、Ack 未发的消息把 Ack 打在已死连接上重投一次） |
 | 链路 | 消费：AMQP headers 提取续链；生产：producer span + headers 注入（W3C traceparent） |
 | 指标 | `mq.rabbitmq.consumer.messages{topic,group,outcome}` / `retries` / `dead_letters`；`mq.rabbitmq.producer.messages{topic}` / `errors{topic}` |
 | QoS | prefetch 缺省 10 |
