@@ -2,13 +2,18 @@ package rabbit
 
 import (
 	"context"
+	"fmt"
 	"sync"
 
 	amqp "github.com/rabbitmq/amqp091-go"
 
+	"github.com/gomooth/framework/telemetry"
+	"github.com/gomooth/mq"
 	"github.com/gomooth/mq/metrics"
 	"github.com/gomooth/mq/types"
 	"github.com/gomooth/xerror"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // producer 生产者实现：Start 建连取通道，Produce 经默认交换机按 routing key 投递；
@@ -137,6 +142,24 @@ func (p *producer) ProduceBatch(ctx context.Context, dest string, messages [][]b
 }
 
 func (p *producer) publish(ctx context.Context, dest string, body []byte) error {
+	// 前置取消检查（对齐 mq-redis/mq-httpsqs 形态：停机路径不再发起发布）
+	if err := ctx.Err(); err != nil {
+		p.m.OnError(dest)
+		return xerror.WrapWithXCode(err, mq.ErrMQPublish)
+	}
+
+	// 生产侧 span（对齐三引擎形态）：链路在生产段有 span 记录，headers
+	// 注入 span 派生上下文——消费端经 propagateFromDelivery 提取续链
+	tracer := telemetry.Tracer("mq.rabbit.producer")
+	ctx, span := tracer.Start(ctx, fmt.Sprintf("%s produce", dest),
+		trace.WithAttributes(
+			attribute.String("messaging.system", "amqp"),
+			attribute.String("messaging.destination", dest),
+		),
+		trace.WithSpanKind(trace.SpanKindProducer),
+	)
+	defer span.End()
+
 	ch, err := p.channel()
 	if err != nil {
 		p.m.OnError(dest)

@@ -15,6 +15,8 @@ import (
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // newTestProducer 构造接 fake 的生产者。
@@ -269,4 +271,37 @@ func TestProducer_PublishInjectsTraceHeaders(t *testing.T) {
 	require.True(t, isStr)
 	assert.Contains(t, tpStr, span.SpanContext().TraceID().String(),
 		"traceparent 应含当前 span 的 trace id")
+}
+
+// TestProducerSpanInjectedIntoHeaders 生产侧 span 接入（对齐 mq-redis/
+// mq-kafka/mq-httpsqs 三引擎形态）：调用方无 span 的裸 ctx——生产侧应自
+// 建 producer span，并将 span 派生上下文注入消息 headers（现形态直接
+// inject 原始 ctx：裸 ctx 无有效 span 上下文，headers 恒空）。
+func TestProducerSpanInjectedIntoHeaders(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	telemetry.SetProvider(telemetry.NewProvider(telemetry.WithTracerProvider(tp)))
+	t.Cleanup(func() { telemetry.SetProvider(nil) })
+
+	ch, p, err := newTestProducer(t, ProducerConfig{URL: "amqp://x"})
+	require.NoError(t, err)
+	require.NoError(t, p.Start(context.Background()))
+
+	require.NoError(t, p.Produce(context.Background(), "q-span", []byte("m")))
+
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+	require.Len(t, ch.published, 1)
+	tpHdr, _ := ch.published[0].headers["traceparent"].(string)
+	require.NotEmpty(t, tpHdr, "生产侧 span 应注入 traceparent header（链路传播闭合）")
+
+	var found bool
+	for _, s := range recorder.Ended() {
+		if s.Name() == "q-span produce" && s.SpanKind() == trace.SpanKindProducer {
+			found = true
+		}
+	}
+	assert.True(t, found, "应存在 producer kind 的 produce span")
+
+	_ = p.Shutdown(context.Background())
 }
