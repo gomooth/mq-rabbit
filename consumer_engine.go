@@ -237,7 +237,8 @@ func (e *consumerEngine) Start(ctx context.Context) error {
 		// 消费循环自愈：消息级 panic 已在 handleDelivery 就地消化（Nack
 		// 重投+最小退避）；此处兜底循环体自身（订阅/重连路径）panic——
 		// SafeGoRestart 退避重启同一注册闭包（先例 mq-redis/mq-httpsqs）；
-		// WG 计账内聚于内核每轮 Add/Done，引擎侧不手工计账——否则重启轮
+		// WG 计账内聚于内核全生命期计账（spawn Add
+		// 一次/终退 Done 一次），引擎侧不手工计账——否则重启轮
 		// 收尾 Done 比 Add 多 1，负计数进程级 panic
 		e.SafeGoRestart(engineCtx, fmt.Sprintf("consume-%s", r.queueName), func() {
 			e.consumeLoop(engineCtx, r)

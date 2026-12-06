@@ -18,12 +18,19 @@ type IConn interface {
 	Close() error
 }
 
-// IChannel 驱动用到的 amqp 通道最小面（declare/bind/consume/publish/手动确认）。
+// IChannel 驱动用到的 amqp 通道最小面（declare/bind/consume/publish/
+// 发布确认/退回监听/手动确认）。
 type IChannel interface {
 	QueueDeclare(name string, durable, autoDelete, exclusive, noWait bool, args amqp.Table) (amqp.Queue, error)
 	QueueBind(queue, key, exchange string, noWait bool, args amqp.Table) error
 	Consume(queue, consumer string, autoAck, exclusive, noLocal, noWait bool, args amqp.Table) (<-chan amqp.Delivery, error)
 	PublishWithContext(ctx context.Context, exchange, key string, mandatory, immediate bool, msg amqp.Publishing) error
+	// Confirm 置 publisher confirm 模式：服务端对每条 publish 回确认。
+	Confirm(noWait bool) error
+	// NotifyPublish 注册发布确认监听（通道关闭时监听 chan 会被关闭）。
+	NotifyPublish(chan amqp.Confirmation) chan amqp.Confirmation
+	// NotifyReturn 注册不可路由退回监听（mandatory 发布无法路由时触发）。
+	NotifyReturn(chan amqp.Return) chan amqp.Return
 	Qos(prefetchCount, prefetchSize int, global bool) error
 	Ack(tag uint64, multiple bool) error
 	Nack(tag uint64, multiple, requeue bool) error
@@ -60,6 +67,18 @@ func (a *channelAdapter) Consume(queue, consumer string, autoAck, exclusive, noL
 
 func (a *channelAdapter) PublishWithContext(ctx context.Context, exchange, key string, mandatory, immediate bool, msg amqp.Publishing) error {
 	return a.ch.PublishWithContext(ctx, exchange, key, mandatory, immediate, msg)
+}
+
+func (a *channelAdapter) Confirm(noWait bool) error {
+	return a.ch.Confirm(noWait)
+}
+
+func (a *channelAdapter) NotifyPublish(c chan amqp.Confirmation) chan amqp.Confirmation {
+	return a.ch.NotifyPublish(c)
+}
+
+func (a *channelAdapter) NotifyReturn(c chan amqp.Return) chan amqp.Return {
+	return a.ch.NotifyReturn(c)
 }
 
 func (a *channelAdapter) Qos(prefetchCount, prefetchSize int, global bool) error {

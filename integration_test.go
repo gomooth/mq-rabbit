@@ -124,3 +124,56 @@ func TestIntegration_RabbitCrashRedelivery(t *testing.T) {
 	assert.GreaterOrEqual(t, handled.Load(), int32(4),
 		"首条消息应经连接被杀重投，3 条全部最终消费（3 条 + 至少 1 次重投）")
 }
+
+// TestIntegration_ProducerConfirmAcked 真链路确认等待：已声明队列上发布 →
+// broker 发布确认到达 → Produce 成功（确认等待不误伤正常投递路径）。
+func TestIntegration_ProducerConfirmAcked(t *testing.T) {
+	dialProbe(t)
+
+	queue := fmt.Sprintf("it-producer-confirm-%d", time.Now().UnixNano())
+	conn, err := amqp.Dial(rabbitBrokerURL())
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+	ch, err := conn.Channel()
+	require.NoError(t, err)
+	// durable=true：本机 RabbitMQ 4.x 默认禁用瞬态非独占队列
+	// （transient_nonexcl_queues），与既有集成档同款声明
+	_, err = ch.QueueDeclare(queue, true, false, false, false, nil)
+	require.NoError(t, err)
+	defer func() { _, _ = ch.QueueDelete(queue, false, false, false) }()
+
+	p, err := NewProducer(ProducerConfig{URL: rabbitBrokerURL()})
+	require.NoError(t, err)
+	require.NoError(t, p.Start(context.Background()))
+
+	require.NoError(t, p.Produce(context.Background(), queue, []byte("m")),
+		"已声明队列上的发布应获 broker 确认并成功返回")
+
+	_ = p.Shutdown(context.Background())
+}
+
+// TestIntegration_ProducerUnroutableReturn 真链路不可路由：声明无绑定的
+// direct 交换机 → mandatory 发布被 broker 经 basic.return 退回 → Produce
+// 显式报错（此前 mandatory=false：broker 静默丢弃且无退回）。
+func TestIntegration_ProducerUnroutableReturn(t *testing.T) {
+	dialProbe(t)
+
+	exchange := fmt.Sprintf("it-producer-unroutable-%d", time.Now().UnixNano())
+	conn, err := amqp.Dial(rabbitBrokerURL())
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+	ch, err := conn.Channel()
+	require.NoError(t, err)
+	require.NoError(t, ch.ExchangeDeclare(exchange, "direct", false, false, false, false, nil))
+	defer func() { _ = ch.ExchangeDelete(exchange, false, false) }()
+
+	p, err := NewProducer(ProducerConfig{URL: rabbitBrokerURL(), Exchange: exchange})
+	require.NoError(t, err)
+	require.NoError(t, p.Start(context.Background()))
+
+	err = p.Produce(context.Background(), "no-bound-queue", []byte("m"))
+	require.Error(t, err, "不可路由消息应被 broker 退回并显式报错")
+	assert.Contains(t, err.Error(), "unroutable")
+
+	_ = p.Shutdown(context.Background())
+}

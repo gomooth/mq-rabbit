@@ -3,6 +3,7 @@ package rabbit
 import (
 	"context"
 	"errors"
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -47,6 +48,15 @@ type fakeChannel struct {
 	nackedAt            []time.Time  // 每次 Nack 的发生时刻（安置节流断言用）
 	publishErr          error        // 非空时 PublishWithContext 失败（错误路径测试注入）
 	declarePanicFirstN  atomic.Int32 // >0 时前 N 次 QueueDeclare panic（消费循环体 panic 注入，测试专用）
+
+	// --- publisher confirm / 退回模拟（broker 侧行为）---
+	confirmMode    bool                   // Confirm() 调用后置位：未置位不发确认（对齐真 broker——无 confirm 模式无确认）
+	confirmSeq     uint64                 // 确认 delivery tag 序号（Confirm() 时归零：新通道重新计数）
+	confirmCh      chan amqp.Confirmation // NotifyPublish 注册的监听（单注册位）
+	returnCh       chan amqp.Return       // NotifyReturn 注册的监听
+	confirmSilent  bool                   // 置位则只记录不确认（确认超时用例注入）
+	unroutable     bool                   // 置位则发布被视为不可路由：mandatory 时退回（NO_ROUTE）再确认
+	confirmDieOnce bool                   // 置位则下次发布后不确认、直接关闭两监听（broker 在确认前死亡：通道关闭连带监听 chan 关闭，对齐 amqp091 库语义）
 }
 
 type fakeBind struct {
@@ -55,6 +65,7 @@ type fakeBind struct {
 
 type fakePublish struct {
 	exchange, key string
+	mandatory     bool
 	body          []byte
 	headers       amqp.Table
 }
@@ -108,13 +119,80 @@ func (ch *fakeChannel) Nack(tag uint64, multiple, requeue bool) error {
 	return nil
 }
 
-func (ch *fakeChannel) PublishWithContext(ctx context.Context, exchange, key string, mandatory, immediate bool, msg amqp.Publishing) error {
+// Confirm 模拟置 publisher confirm 模式：此后每条发布回一条确认
+// （confirmSilent 除外）；确认序号按通道重新计数（对齐真 broker
+// 每通道 delivery tag 从 1 重排）。
+func (ch *fakeChannel) Confirm(noWait bool) error {
 	ch.mu.Lock()
 	defer ch.mu.Unlock()
+	ch.confirmMode = true
+	ch.confirmSeq = 0
+	return nil
+}
+
+// NotifyPublish 记录确认监听（单注册位——驱动侧每通道恰注册一次）。
+func (ch *fakeChannel) NotifyPublish(c chan amqp.Confirmation) chan amqp.Confirmation {
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+	ch.confirmCh = c
+	return c
+}
+
+// NotifyReturn 记录退回监听（同上单注册位）。
+func (ch *fakeChannel) NotifyReturn(c chan amqp.Return) chan amqp.Return {
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+	ch.returnCh = c
+	return c
+}
+
+func (ch *fakeChannel) PublishWithContext(ctx context.Context, exchange, key string, mandatory, immediate bool, msg amqp.Publishing) error {
+	ch.mu.Lock()
 	if ch.publishErr != nil {
-		return ch.publishErr
+		err := ch.publishErr
+		ch.mu.Unlock()
+		return err
 	}
-	ch.published = append(ch.published, fakePublish{exchange: exchange, key: key, body: msg.Body, headers: msg.Headers})
+	ch.published = append(ch.published, fakePublish{
+		exchange: exchange, key: key, mandatory: mandatory,
+		body: msg.Body, headers: msg.Headers,
+	})
+	sendConfirm := ch.confirmMode && !ch.confirmSilent && !ch.confirmDieOnce
+	var seq uint64
+	if sendConfirm {
+		ch.confirmSeq++
+		seq = ch.confirmSeq
+	}
+	dieOnce := ch.confirmDieOnce
+	ch.confirmDieOnce = false
+	unroutable := ch.unroutable && mandatory
+	confirmCh, returnCh := ch.confirmCh, ch.returnCh
+	ch.mu.Unlock()
+
+	if dieOnce {
+		// broker 在发布后、确认前死亡：通道关闭，两监听 chan 随之关闭
+		if confirmCh != nil {
+			close(confirmCh)
+		}
+		if returnCh != nil {
+			close(returnCh)
+		}
+		return nil
+	}
+
+	// 模拟 broker：不可路由先退回（basic.return）再确认（basic.ack）——
+	// 退回仅对 mandatory 发布发生（否则 broker 直接丢弃不退回）
+	if unroutable && returnCh != nil {
+		returnCh <- amqp.Return{
+			ReplyCode:  312,
+			ReplyText:  "NO_ROUTE",
+			Exchange:   exchange,
+			RoutingKey: key,
+		}
+	}
+	if sendConfirm && confirmCh != nil {
+		confirmCh <- amqp.Confirmation{DeliveryTag: seq, Ack: true}
+	}
 	return nil
 }
 
@@ -368,8 +446,9 @@ func (c *countingConn) Close() error {
 
 // TestConsumeLoopRestartThenShutdownNoNegativeCounter 消费循环体（订阅路径，
 // 非消息级 handler）panic 一次 → SafeGoRestart 自愈重启 → Cancel 停机 →
-// WG.Wait 收尾不崩溃：引擎侧若在 SafeGoRestart 之外手工 WG 计账，与内核每轮
-// Add/Done（mq/engine runGuarded）叠加会使重启轮收尾 Done 比 Add 多 1——
+// WG.Wait 收尾不崩溃：引擎侧若在 SafeGoRestart 之外手工 WG 计账，与内核计账
+// 叠加失衡会使重启轮收尾 Done 比 Add 多 1（内核计账现为全生命期一次 Add/
+// Done，历史事故形态为每轮 Add/Done）——
 // sync: negative WaitGroup counter 进程级 panic。注入缝 = fake 的 QueueDeclare
 // 首次调用 panic（consumeLoop 循环体内的真实调用点，消息级 handler 不涉及）。
 func TestConsumeLoopRestartThenShutdownNoNegativeCounter(t *testing.T) {
@@ -889,4 +968,33 @@ func TestSettleFailureNackThrottled(t *testing.T) {
 	gap := nackedAt[1].Sub(nackedAt[0])
 	assert.GreaterOrEqual(t, gap, time.Second,
 		"连续安置失败的 Nack 间隔应 ≥1s（节流防热循环），实际间隔 %v", gap)
+}
+
+// TestConsumeLoopPersistentPanicThenShutdown 持续 panic 循环下的停机：
+// QueueDeclare 每轮 panic（循环级注入、无上限），Start 后重启轮持续滚动，
+// 随即 Shutdown（内核契约 cancel-then-Wait）。停机应干净有界返回、
+// 停机后新开 declare 轮 ≤1。
+func TestConsumeLoopPersistentPanicThenShutdown(t *testing.T) {
+	ch, svr := newTestConsumer(t,
+		WithConsumer("panic-loop-queue", types.FuncHandler(func(context.Context, types.Message) error {
+			return nil
+		})),
+	)
+	ch.declarePanicFirstN.Store(math.MaxInt32) // 循环体持续 panic：不设上限
+
+	require.NoError(t, svr.Start(context.Background()))
+
+	// 重启轮滚动观察：倒计数推进 = panic 轮在滚（退避翻倍下前几轮仍密）
+	start := ch.declarePanicFirstN.Load()
+	require.Eventually(t, func() bool {
+		return ch.declarePanicFirstN.Load() <= start-3
+	}, 5*time.Second, 20*time.Millisecond, "持续 panic 轮应滚动")
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	require.NoError(t, svr.Shutdown(shutdownCtx))
+
+	n := ch.declarePanicFirstN.Load()
+	time.Sleep(200 * time.Millisecond)
+	assert.GreaterOrEqual(t, ch.declarePanicFirstN.Load(), n-1, "停机后新开轮应有界（≤1）")
 }

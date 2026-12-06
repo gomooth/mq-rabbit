@@ -25,10 +25,10 @@ producer, err := mqrabbit.NewProducer(mqrabbit.ProducerConfig{URL: "amqp://..."}
 
 | 维度 | 语义 |
 |---|---|
-| 投递保证 | at-least-once：manual-ack，handler 成功 Ack；未完成 Nack 重投（安置失败后前置 1s 节流防热循环） |
+| 投递保证 | 消费 at-least-once：manual-ack，handler 成功 Ack；未完成 Nack 重投（安置失败后前置 1s 节流防热循环）。生产 publisher confirm：每条发布等 broker 确认方返回（`ProducerConfig.ConfirmTimeout` 缺省 5s，超时按通道故障重建重试一次）；mandatory=true——不可路由经 broker 退回并显式报错，不静默丢弃 |
 | 重试 | 仅 Sync 策略（`RetryModeRequeue` 显式拒绝——Nack 立即重投无延迟，与 kafka/redis 语义不同） |
 | 消费自愈 | 消息级 panic 就地消化（span 标错 + 限频日志 + Nack 重投 + 最小退避）；循环体 panic 由 SafeGoRestart 兜底重启 |
-| 断线自愈 | 单飞重连（连接代际比对）；通道故障生产侧重建一次重试 |
+| 断线自愈 | 单飞重连（连接代际比对）；通道/连接故障（含确认超时）生产侧重建一次重试——不可路由退回为确定性失败，不重试 |
 | 停机次序 | cancel → 等循环退净（含在途消息 Ack）→ failedWrapper 带超时排空 → 关连接（与 redis 同向：先关会让停机窗口内处理完成、Ack 未发的消息把 Ack 打在已死连接上重投一次） |
 | 链路 | 消费：AMQP headers 提取续链；生产：producer span + headers 注入（W3C traceparent） |
 | 指标 | `mq.rabbitmq.consumer.messages{topic,group,outcome}` / `retries` / `dead_letters`；`mq.rabbitmq.producer.messages{topic}` / `errors{topic}` |
