@@ -217,7 +217,10 @@ func (e *consumerEngine) Start(ctx context.Context) error {
 	for _, reg := range regs {
 		r := reg
 		e.WG.Add(1)
-		e.SafeGo(fmt.Sprintf("consume-%s", r.queueName), func() {
+		// 消费循环自愈：消息级 panic 已在 handleDelivery 就地消化（Nack
+		// 重投+最小退避）；此处兜底循环体自身（订阅/重连路径）panic——
+		// SafeGoRestart 退避重启同一注册闭包（先例 mq-redis/mq-httpsqs）
+		e.SafeGoRestart(engineCtx, fmt.Sprintf("consume-%s", r.queueName), func() {
 			defer e.WG.Done()
 			e.consumeLoop(engineCtx, r)
 		}, e.opt.panicHandler)
@@ -272,8 +275,9 @@ var panicBackoff = time.Second
 //   - handler panic：span 标记 Error → 落 panic 日志（限频防毒消息刷屏，
 //     ErrorContext 携 span ctx——链路开启时行尾自动带 trace_id）→ span.End
 //     → 返回 (哨兵 err, true)——循环侧统一走「未完成 → Nack 重投」路径
-//     （停机窗口由循环的 ctx 检查拦下不 Nack），之后最小退避、循环继续
-//     （推送模式循环不死即自愈，无需 SafeGoRestart）；
+//     （停机窗口由循环的 ctx 检查拦下不 Nack），之后最小退避、循环继续；
+//     循环体自身 panic 由挂载侧 SafeGoRestart 兜底重启（消息级消化之外
+//     的残余风险面收口）
 //   - 非 panic：按 OnMessage 结果标记 span 终态后返回。
 func (e *consumerEngine) handleDelivery(ctx context.Context, qc queueConsumer, d amqp.Delivery) (err error, panicked bool) {
 	msgCtx := propagateFromDelivery(ctx, d)

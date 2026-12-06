@@ -1,6 +1,8 @@
 package rabbit
 
 import (
+	"github.com/gomooth/mq/logutil"
+
 	"bytes"
 	"context"
 	"log/slog"
@@ -35,6 +37,9 @@ func setupRabbitPanicFixture(t *testing.T) (*tracetest.SpanRecorder, *bytes.Buff
 }
 
 func TestConsumerHandlerPanicNackAndLoopSurvives(t *testing.T) {
+	// panic 日志经 logutil.ShouldEmit 限频（同键步长 256）——不复位则
+	// count=2 第二迭代日志被限、断言空 buf（复跑幂等钩子，先例 mq-kafka）
+	logutil.ResetEmitForTest()
 	orig := panicBackoff
 	panicBackoff = 10 * time.Millisecond
 	t.Cleanup(func() { panicBackoff = orig })
